@@ -32,7 +32,10 @@ def calc_path(poly, width, bStartTop=False):
 		if x > poly_inner.bounds[2]: x = poly_inner.bounds[2]
 
 		# Get both intersections of current x with y
-		intersections_y = [l[1] for l in poly_inner.intersection(LineString([(x, poly_inner.bounds[1]), (x, poly_inner.bounds[3])])).coords[:]]
+		vertline = LineString([(x, poly_inner.bounds[1]), (x, poly_inner.bounds[3])])
+		intersections = poly_inner.intersection(vertline)
+		if (type(intersections) != type(vertline)): continue
+		intersections_y = [l[1] for l in intersections.coords[:]]
 		intersections_y.sort()
 		if bStartTop: intersections_y.reverse()
 		if len(intersections_y) < 2:

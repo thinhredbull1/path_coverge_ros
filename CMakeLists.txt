@@ -11,8 +11,6 @@ find_package(catkin REQUIRED COMPONENTS
   rospy
   std_msgs
   geometry_msgs
-  message_generation
-  rosruby
 )
 
 ## System dependencies are found with CMake's conventions
@@ -56,10 +54,10 @@ find_package(catkin REQUIRED COMPONENTS
 # )
 
 ## Generate services in the 'srv' folder
-add_service_files(
-  FILES
-  PolygonDecompose.srv
-)
+#add_service_files(
+#  FILES
+#  PolygonDecompose.srv
+#)
 
 ## Generate actions in the 'action' folder
 # add_action_files(
@@ -74,9 +72,6 @@ generate_messages(
   std_msgs
   geometry_msgs
 )
-
-rosruby_setup()
-rosruby_generate_messages(std_msgs geometry_msgs)
 
 ################################################
 ## Declare ROS dynamic reconfigure parameters ##

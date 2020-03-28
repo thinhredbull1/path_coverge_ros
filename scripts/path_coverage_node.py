@@ -1,28 +1,31 @@
 #!/usr/bin/env python
 # -*- coding: iso-8859-15 -*-
 
+import os
 import rospy
+import rospkg
 import tf
 import actionlib
 import numpy as np
 import pdb
+import json
+import tempfile
 from libs.list_helper import *
 from libs.marker_visualization import MarkerVisualization
 from shapely.geometry import Polygon, Point
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
 from actionlib_msgs.msg import GoalStatus
-from std_msgs.msg import Int8MultiArray
 from geometry_msgs.msg import PointStamped
 from nav_msgs.msg import OccupancyGrid
 from math import *
 from libs.trapezoidal_coverage import calc_path as trapezoid_calc_path
 from libs.border_drive import border_calc_path
-from path_coverage.srv import *
 
 
 class MapDrive(MarkerVisualization):
 	def __init__(self):
 		rospy.init_node('map_drive')
+		self.rospack = rospkg.RosPack()
 		MarkerVisualization.__init__(self)
 
 		self.lClickPoints = []
@@ -35,11 +38,6 @@ class MapDrive(MarkerVisualization):
 		rospy.Subscriber("/clicked_point", PointStamped, self.rvizPointReceived)
 		rospy.Subscriber("/move_base/global_costmap/costmap", OccupancyGrid, self.globalCostmapReceived)
 		self.move_base = actionlib.SimpleActionClient("move_base", MoveBaseAction)
-
-		if self.boustropheon_decomposition:
-			rospy.loginfo("Waiting for boustrophedon_decomposition service..")
-			rospy.wait_for_service('/boustrophedon_decomposition')
-			self.boustrophedon_decomposition = rospy.ServiceProxy('/boustrophedon_decomposition', PolygonDecompose)
 
 		rospy.loginfo("Waiting for the move_base action server to come up")
 		self.move_base.wait_for_server()
@@ -70,7 +68,7 @@ class MapDrive(MarkerVisualization):
 				rospy.loginfo("Creating polygon %s" % (str(points)))
 				self.visualize_area(points, close=True)
 				if self.boustropheon_decomposition:
-					self.do_boustrophedon(Polygon(points))
+					self.do_boustrophedon(Polygon(points), self.costmap)
 				else:
 					self.drive_polygon(Polygon(points))
 				self.visualize_area(points, close=True, show=False)
@@ -79,56 +77,55 @@ class MapDrive(MarkerVisualization):
 		self.visualize_area(points, close=False)
 
 
-	def do_boustrophedon(self, poly):
+	def do_boustrophedon(self, poly, costmap):
 		# Cut polygon area from costmap
 		(minx, miny, maxx, maxy) = poly.bounds
 		rospy.loginfo("Converting costmap at x=%.2f..%.2f, y=%.2f %.2f for Boustrophedon Decomposition" % (minx, maxx, miny, maxy))
 
 		# Convert to costmap coordinate
-		minx = round((minx-self.costmap.info.origin.position.x)/self.costmap.info.resolution)
-		maxx = round((maxx-self.costmap.info.origin.position.x)/self.costmap.info.resolution)
-		miny = round((miny-self.costmap.info.origin.position.y)/self.costmap.info.resolution)
-		maxy = round((maxy-self.costmap.info.origin.position.y)/self.costmap.info.resolution)
+		minx = round((minx-costmap.info.origin.position.x)/costmap.info.resolution)
+		maxx = round((maxx-costmap.info.origin.position.x)/costmap.info.resolution)
+		miny = round((miny-costmap.info.origin.position.y)/costmap.info.resolution)
+		maxy = round((maxy-costmap.info.origin.position.y)/costmap.info.resolution)
 
 		# Check min/max limits
 		if minx < 0: minx = 0
-		if maxx > self.costmap.info.width: maxx = self.costmap.info.width
+		if maxx > costmap.info.width: maxx = costmap.info.width
 		if miny < 0: miny = 0
-		if maxy > self.costmap.info.height: maxy = self.costmap.info.height
+		if maxy > costmap.info.height: maxy = costmap.info.height
 		
 		# Transform costmap values to values expected by boustrophedon_decomposition script
 		rows = []
 		for ix in range(int(minx), int(maxx)):
-			column = Int8MultiArray()
+			column = []
 			for iy in range(int(miny), int(maxy)):
-				x = ix*self.costmap.info.resolution+self.costmap.info.origin.position.x
-				y = iy*self.costmap.info.resolution+self.costmap.info.origin.position.y
-				data = self.costmap.data[int(iy*self.costmap.info.width+ix)]
+				x = ix*costmap.info.resolution+costmap.info.origin.position.x
+				y = iy*costmap.info.resolution+costmap.info.origin.position.y
+				data = costmap.data[int(iy*costmap.info.width+ix)]
 				if data == -1 or not poly.contains(Point([x,y])):
 					# Unknown or not inside polygon: Treat as obstacle
-					column.data.append(0)
-				elif data == 0:
-					# Freespace
-					column.data.append(-1)
+					column.append(0)
+				elif data <= 70:
+					# Freespace (non-lethal)
+					column.append(-1)
 				else:
 					# Obstacle
-					column.data.append(0)
+					column.append(0)
 			rows.append(column)
 		#pdb.set_trace()
 		polygons = []
-		# TODO: service call is repeated: Investigate why it fails from time to time
-		for i in range(100):
-			try:
-				polygons = self.boustrophedon_decomposition(rows).polygons
-				break
-			except:
-				rospy.logerr("Service call failed")
+		with tempfile.NamedTemporaryFile(delete=False) as ftmp:
+			ftmp.write(json.dumps(rows))
+			ftmp.flush()
+			boustrophedon_script = os.path.join(self.rospack.get_path('path_coverage'), "scripts/boustrophedon_decomposition.rb")
+			with os.popen("%s %s" % (boustrophedon_script, ftmp.name)) as fscript:
+				polygons = json.loads(fscript.readline())
 		for poly in polygons:
 			points = [
 					(
-					(point.x+minx)*self.costmap.info.resolution+self.costmap.info.origin.position.x, 
-					(point.y+miny)*self.costmap.info.resolution+self.costmap.info.origin.position.y
-					) for point in poly.points]
+					(point[0]+minx)*costmap.info.resolution+costmap.info.origin.position.x,
+					(point[1]+miny)*costmap.info.resolution+costmap.info.origin.position.y
+					) for point in poly]
 			rospy.loginfo("Creating polygon from Boustrophedon Decomposition %s" % (str(points)))
 			self.drive_polygon(Polygon(points))
 		rospy.loginfo("Boustrophedon Decomposition done")

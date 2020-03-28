@@ -2,18 +2,14 @@
 
 require 'tempfile'
 require 'json'
-require 'pry'
+#require 'pry'
 require 'logger'
-require 'ros'
-require 'path_coverage/PolygonDecompose'
-require 'geometry_msgs/Polygon'
-require 'geometry_msgs/Point32'
 
 
 # Ruby implementation of Coverage Path Planning: The Boustrophedon Decomposition
 # https://www.ri.cmu.edu/publications/coverage-path-planning-the-boustrophedon-decomposition/
 module BoustrophedonDecomposition
-	@logger = Logger.new(STDOUT)
+	@logger = Logger.new(STDERR)
 
 	class Cell
 		attr_reader :neighbours
@@ -325,38 +321,22 @@ end
 if __FILE__ == $0
 	BoustrophedonDecomposition.logger.level = Logger::INFO
 
-	node = ROS::Node.new('boustrophedon_decomposition')
-	server = node.advertise_service('/boustrophedon_decomposition', Path_coverage::PolygonDecompose) do |req, res|
-		BoustrophedonDecomposition.logger.info "boustrophedon_decomposition service request."
-		map = req.rows.map { |row| row.data}
-		begin
-			cells = BoustrophedonDecomposition.decompose(map)
-			cells.each do |cell|
-				poly = Geometry_msgs::Polygon.new
-				poly.points = cell.points.map do |point|
-					Geometry_msgs::Point32.new({x: point[0], y: point[1]})
-				end
-				if poly.points.length > 2
-					res.polygons.push(poly)
-				end
-			end
-			BoustrophedonDecomposition.logger.info "boustrophedon_decomposition done."
-			true
-		rescue => e
-			BoustrophedonDecomposition.logger.error e.backtrace
-			tmpfile = Tempfile.new('boustrophedon_request')
-			BoustrophedonDecomposition.logger.error "boustrophedon_decomposition failed, saving map to #{tmpfile.path}"
-			tmpfile.write(JSON.generate(map))
-			ObjectSpace.undefine_finalizer(tmpfile) # do not remove the file
-			tmpfile.close
+	indata = ARGF.read
+	begin
+		map = JSON.parse(indata)
+		BoustrophedonDecomposition.logger.info "Boustrophedon_decomposition started."
+		cells = BoustrophedonDecomposition.decompose(map)
+		BoustrophedonDecomposition.logger.info "boustrophedon_decomposition done."
 
-			#binding.pry # open console
-			false
-		end
-	end
-	BoustrophedonDecomposition.logger.info "Boustrophedon_decomposition node started."
+		puts cells.select{ |cell| cell.points.length > 2}.map{ |cell| cell.points }.to_json
+	rescue => e
+		BoustrophedonDecomposition.logger.error e.backtrace
+		tmpfile = Tempfile.new('boustrophedon_request')
+		BoustrophedonDecomposition.logger.error "boustrophedon_decomposition failed, saving map to #{tmpfile.path}"
+		tmpfile.write(indata)
+		ObjectSpace.undefine_finalizer(tmpfile) # do not remove the file
+		tmpfile.close
 
-	while node.ok?
-		node.spin
+		#binding.pry # open console
 	end
 end
