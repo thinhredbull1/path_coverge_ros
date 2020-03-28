@@ -1,0 +1,21 @@
+<?xml version="1.0"?>
+<launch>
+	<arg name="costmap_disable_inflation" default="true"/>
+	<arg name="boustropheon_decomposition" default="true"/>
+	<arg name="border_drive" default="false"/>
+
+	<node pkg="path_coverage" type="path_coverage_node.py" name="path_coverage" output="screen">
+		<param name="boustropheon_decomposition" value="$(arg boustropheon_decomposition)"/>
+		<param name="border_drive" value="$(arg border_drive)"/>
+	</node>
+
+	<node pkg="path_coverage" type="boustrophedon_decomposition.rb" name="boustrophedon_decomposition" output="screen"/>
+
+	<node name="dynparam_global_costmap" pkg="dynamic_reconfigure" type="dynparam" args="set /move_base/global_costmap/inflation_layer '{enabled: False}'" if="$(arg costmap_disable_inflation)">
+		<param name="enabled" value="false"/>
+	</node>
+
+	<node name="dynparam_local_costmap" pkg="dynamic_reconfigure" type="dynparam" args="set /move_base/local_costmap/inflation_layer '{enabled: False}'" if="$(arg costmap_disable_inflation)">
+		<param name="enabled" value="false"/>
+	</node>
+</launch>
