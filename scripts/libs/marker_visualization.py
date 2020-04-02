@@ -13,9 +13,7 @@ class MarkerVisualization:
 		self.pub_marker = rospy.Publisher("path_coverage_marker", Marker, queue_size=16)
 	
 	def visualization_cleanup(self):
-		print self.last_points
 		for id, points in self.last_points.items():
-			print id, points
 			if points is not None:
 				self.visualize_trapezoid(points, id=id, show=False)
 			self.last_points = {}
@@ -30,17 +28,22 @@ class MarkerVisualization:
 		self.visualize_trapezoid(points, show, close, id=1, red=1.0, blue=0.0)
 
 	def visualize_trapezoid(self, points, show=True, close=True, id=0, red=0.0, green=0.0, blue=1.0):
+		if len(points) < 2: return
+
 		self.last_points[id] = points if show else None
 
 		msg = Marker()
-		msg.header.frame_id = self.frame_id
+		msg.header.frame_id = self.global_frame
 		msg.header.stamp = rospy.Time.now()
 		msg.ns = "trapezoid"
 		msg.lifetime = rospy.Duration(0)
 		msg.id = id
 		msg.type = Marker.LINE_STRIP
 		msg.action = Marker.ADD if show else Marker.DELETE
-		msg.pose.orientation.w
+		msg.pose.orientation.w = 1
+		msg.pose.orientation.x = 0
+		msg.pose.orientation.y = 0
+		msg.pose.orientation.z = 0
 		msg.scale.x = 0.02;
 		# blue
 		msg.color.r = red;
@@ -61,14 +64,17 @@ class MarkerVisualization:
 		self.last_path = path if show else None
 		for pos_last,pos_cur in pairwise(path):
 			msg = Marker()
-			msg.header.frame_id = self.frame_id
+			msg.header.frame_id = self.global_frame
 			msg.header.stamp = rospy.Time.now()
 			msg.ns = "path"
 			msg.lifetime = rospy.Duration(0)
 			msg.id = i
 			msg.type = Marker.ARROW
 			msg.action = Marker.ADD if show else Marker.DELETE
-			msg.pose.orientation.w
+			msg.pose.orientation.w = 1
+			msg.pose.orientation.x = 0
+			msg.pose.orientation.y = 0
+			msg.pose.orientation.z = 0
 			msg.scale.x = 0.01; # shaft diameter
 			msg.scale.y = 0.03; # head diameter
 			# green
