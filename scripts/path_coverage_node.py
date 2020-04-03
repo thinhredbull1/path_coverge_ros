@@ -205,7 +205,9 @@ class MapDrive(MarkerVisualization):
 			cellx = round((local_pose.pose.position.x-self.local_costmap.info.origin.position.x)/self.local_costmap.info.resolution)
 			celly = round((local_pose.pose.position.y-self.local_costmap.info.origin.position.y)/self.local_costmap.info.resolution)
 			cellidx = int(celly*self.local_costmap.info.width+cellx)
-			print celly,cellx,cellidx,len(self.local_costmap.data)
+			if cellidx < 0 or cellidx >= len(self.local_costmap.data):
+				rospy.logwarn("get_closes_possible_goal landed outside costmap, returning original goal.")
+				return pos_next
 			cost = self.local_costmap.data[cellidx]
 
 			if (cost >= INSCRIBED_INFLATED_OBSTACLE):
@@ -233,7 +235,6 @@ class MapDrive(MarkerVisualization):
 				closest = self.get_closes_possible_goal(pos_last, pos_next, angle, tolerance)
 				if closest is None:
 					continue
-				print "Correcting", pos_next, closest, np.array(pos_next)-np.array(closest)
 				pos_next = closest
 
 			self.next_pos(pos_last[0], pos_last[1], angle) # rotate in direction of next goal
