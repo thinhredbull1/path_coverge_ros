@@ -39,7 +39,7 @@ class MapDrive(MarkerVisualization):
 		self.global_costmap = None
 		self.robot_width = rospy.get_param("~robot_width", 0.3)
 		self.costmap_max_non_lethal = rospy.get_param("~costmap_max_non_lethal", 70)
-		self.boustropheon_decomposition = rospy.get_param("~boustropheon_decomposition", True)
+		self.boustrophedon_decomposition = rospy.get_param("~boustrophedon_decomposition", True)
 		self.border_drive = rospy.get_param("~border_drive", False)
 		self.base_frame = rospy.get_param("~base_frame", "base_link")
 
@@ -84,7 +84,7 @@ class MapDrive(MarkerVisualization):
 				# last point is close to maximum, construct polygon
 				rospy.loginfo("Creating polygon %s" % (str(points)))
 				self.visualize_area(points, close=True)
-				if self.boustropheon_decomposition:
+				if self.boustrophedon_decomposition:
 					self.do_boustrophedon(Polygon(points), self.global_costmap)
 				else:
 					self.drive_polygon(Polygon(points))
