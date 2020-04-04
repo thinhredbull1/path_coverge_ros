@@ -198,7 +198,7 @@ class MapDrive(MarkerVisualization):
 		#pdb.set_trace()
 		closest = None
 		for pose in plan.poses:
-			pose.header.stamp = rospy.Time(0) # time for lookup does not need to be exakte since we are stopped
+			pose.header.stamp = rospy.Time(0) # time for lookup does not need to be exact since we are stopped
 
 			local_pose = self.tfBuffer.transform(pose, self.local_costmap.header.frame_id)
 
