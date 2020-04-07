@@ -45,11 +45,11 @@ The node that executes the Boustrophedon Decomposition, calculates the back and 
 ### Parameters
 * boustrophedon\_decomposition (bool, default: true)
 
-> Whether to execute the boustrophedon decomposition
+> Whether to execute the Boustrophedon Cellular Decomposition or just do back and forth motions.
 
 * border\_drive (bool, default: false)
 
-> Drive around the cell first
+> Whether to drive around the cell first before doing back and forth motions.
 
 * robot\_width (float, default: 0.3)
 
@@ -64,7 +64,7 @@ The node that executes the Boustrophedon Decomposition, calculates the back and 
 > The robots base frame
 
 ## Additional notes
-It is recommended to set the following parameters of move base to false for the make\_plan to work:
+It is recommended to set the following parameters of move base to false for the make\_plan service to work correctly with this node:
 
 * make\_plan\_clear\_costmap
 
