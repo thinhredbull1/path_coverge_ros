@@ -1,4 +1,4 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 # -*- coding: iso-8859-15 -*-
 
 import os
@@ -73,7 +73,7 @@ class MapDrive(MarkerVisualization):
 		if len(self.lClickPoints) > 2:
 			# All points must have same frame_id
 			if len(set([p.header.frame_id for p in self.lClickPoints])) != 1:
-				raise
+				raise ValueError()
 			points_x = [p.point.x for p in self.lClickPoints]
 			points_y = [p.point.y for p in self.lClickPoints]
 			avg_x_dist = list_avg_dist(points_x)
@@ -131,7 +131,7 @@ class MapDrive(MarkerVisualization):
 			rows.append(column)
 		#pdb.set_trace()
 		polygons = []
-		with tempfile.NamedTemporaryFile(delete=False) as ftmp:
+		with tempfile.NamedTemporaryFile(delete=False,mode='w') as ftmp:
 			ftmp.write(json.dumps(rows))
 			ftmp.flush()
 			boustrophedon_script = os.path.join(self.rospack.get_path('path_coverage'), "scripts/boustrophedon_decomposition.rb")
@@ -148,7 +148,7 @@ class MapDrive(MarkerVisualization):
 		rospy.loginfo("Boustrophedon Decomposition done")
 
 	def next_pos(self, x, y, angle):
-		rospy.loginfo("Moving to (%f, %f, %.0f°)" % (x, y, angle*180/pi))
+		rospy.loginfo("Moving to (%f, %f, %.0fï¿½)" % (x, y, angle*180/pi))
 
 		goal = MoveBaseGoal()
 		angle_quat = tf.transformations.quaternion_from_euler(0, 0, angle)
@@ -251,7 +251,7 @@ class MapDrive(MarkerVisualization):
 			return
 		angle+=pi/2 # up/down instead of left/right
 		poly_rotated = rotate_polygon(polygon, angle)
-		rospy.logdebug("Rotated polygon by %.0f°: %s" % (angle*180/pi, str(poly_rotated.exterior.coords[:])))
+		rospy.logdebug("Rotated polygon by %.0fï¿½: %s" % (angle*180/pi, str(poly_rotated.exterior.coords[:])))
 
 		if self.border_drive:
 			path_rotated = border_calc_path(poly_rotated, self.robot_width)
