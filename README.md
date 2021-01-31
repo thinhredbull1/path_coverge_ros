@@ -7,8 +7,8 @@ divided into cells by an algorithm which resembles the output of the Boustrophed
 ![path coverage demonstration](https://gitlab.com/Humpelstilzchen/path_coverage_ros/-/raw/master/images/path_coverage.gif)
 
 ## Requirements
-- ROS with configured navigation stack that is tuned to drive close to obstacles and to follow a given goal as straight as possible.
-- rospy - as the main script is written in Python 2
+- ROS1 Noetic with configured navigation stack that is tuned to drive close to obstacles and to follow a given goal as straight as possible.
+- rospy - as the main script is written in Python 3 
 - python-shapely
 - python-numpy
 - ruby for the Boustrophedon Decomposition
