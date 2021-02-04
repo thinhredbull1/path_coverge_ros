@@ -1,8 +1,8 @@
-#!/usr/bin/env python
+#!/usr/bin/env python3
 # -*- coding: iso-8859-15 -*-
 
 import rospy
-from list_helper import *
+from libs.list_helper import *
 from visualization_msgs.msg import Marker
 from geometry_msgs.msg import Point
 
@@ -11,6 +11,7 @@ class MarkerVisualization:
 		self.last_points = {}
 		self.last_path = None
 		self.pub_marker = rospy.Publisher("path_coverage_marker", Marker, queue_size=16)
+		self.global_frame = rospy.get_param('~global_frame','map')
 	
 	def visualization_cleanup(self):
 		for id, points in self.last_points.items():
@@ -44,12 +45,12 @@ class MarkerVisualization:
 		msg.pose.orientation.x = 0
 		msg.pose.orientation.y = 0
 		msg.pose.orientation.z = 0
-		msg.scale.x = 0.02;
+		msg.scale.x = 0.02
 		# blue
-		msg.color.r = red;
-		msg.color.g = green;
-		msg.color.b = blue;
-		msg.color.a = 1.0;
+		msg.color.r = red
+		msg.color.g = green
+		msg.color.b = blue
+		msg.color.a = 1.0
 		if close:
 			points = points + [points[0]]
 		for point in points:
@@ -75,11 +76,11 @@ class MarkerVisualization:
 			msg.pose.orientation.x = 0
 			msg.pose.orientation.y = 0
 			msg.pose.orientation.z = 0
-			msg.scale.x = 0.01; # shaft diameter
-			msg.scale.y = 0.03; # head diameter
+			msg.scale.x = 0.01 # shaft diameter
+			msg.scale.y = 0.03 # head diameter
 			# green
-			msg.color.g = 1.0;
-			msg.color.a = 1.0;
+			msg.color.g = 1.0
+			msg.color.a = 1.0
 
 			point_msg_start = Point()
 			point_msg_start.x = pos_last[0]
