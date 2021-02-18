@@ -80,3 +80,4 @@ LGPL
 
 ## TODO
 * The areas to cover needs to be ordered more intelligently (travelling salesman problem)
+* Check global planner performance improvement with https://discourse.ros.org/t/global-planner-goal-tolerance/19013
