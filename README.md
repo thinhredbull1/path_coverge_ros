@@ -81,3 +81,9 @@ LGPL
 ## TODO
 * The areas to cover needs to be ordered more intelligently (travelling salesman problem)
 * Check global planner performance improvement with https://discourse.ros.org/t/global-planner-goal-tolerance/19013
+
+## Related Nodes
+* [automow\_planning](https://github.com/Auburn-Automow/au_automow_common/tree/master/automow_planning) - Not maintained
+* [boustrophedon\_planner](https://github.com/Greenzie/boustrophedon_planner) - Missing client to execute the plan
+* [polygon\_coverage\_planning](https://github.com/ethz-asl/polygon_coverage_planning) - Requires .Net/Mono. Using the paramter wall\_distance for buffer zones fails when it changes the topology (Issue 33)
+* [full\_coverage\_path\_planner](https://github.com/nobleo/full_coverage_path_planner) - Spiral plan, good move\_base integration with custom global planner
