@@ -67,6 +67,9 @@ class MapDrive(MarkerVisualization):
 		self.local_costmap_height = costmap.info.height*costmap.info.resolution
 
 	def rvizPointReceived(self, point):
+		if self.global_costmap is None or self.local_costmap is None:
+			rospy.logerr("No global or local costmap, doing nothing.")
+			return
 		self.lClickPoints.append(point)
 		points = [(p.point.x, p.point.y) for p in self.lClickPoints]
 		self.global_frame = point.header.frame_id
