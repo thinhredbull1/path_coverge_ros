@@ -26,6 +26,9 @@ divided into cells by an algorithm which resembles the output of the Boustrophed
 8. The position of the final point should be close to the first
 9. When the closing point is detected the robot starts to cover the area
 
+## ROS2 Version
+See [BirfenArge/path_coverage](https://github.com/BirfenArge/path_coverage)
+
 ## ROS Nodes
 ### path\_coverage\_node.py
 The node that executes the Boustrophedon Decomposition, calculates the back and forth motions and sends them to move\_base.
@@ -87,3 +90,5 @@ LGPL
 * [boustrophedon\_planner](https://github.com/Greenzie/boustrophedon_planner) - Missing client to execute the plan
 * [polygon\_coverage\_planning](https://github.com/ethz-asl/polygon_coverage_planning) - Requires .Net/Mono. Using the paramter wall\_distance for buffer zones fails when it changes the topology (Issue 33)
 * [full\_coverage\_path\_planner](https://github.com/nobleo/full_coverage_path_planner) - Spiral plan, good move\_base integration with custom global planner
+* [Fields2Cover](https://github.com/Fields2Cover/Fields2Cover)
+* [slic3r\_coverage\_planner](https://github.com/ClemensElflein/slic3r_coverage_planner/)
