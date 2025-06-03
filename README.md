@@ -74,9 +74,7 @@ It is recommended to set the following parameters of move base to false for the 
 * make\_plan\_add\_unreachable\_goal
 
 ## Author
-Erik Andresen - erik@vontaene.de
-
-Please contact me for bugs or any suggestions
+UNSUPPORTED - try Full Coverage Path Planner or Open Navigation's Nav2 Complete Coverage instead (see Related Notes).
 
 ## License/Copyright
 LGPL
@@ -92,3 +90,4 @@ LGPL
 * [full\_coverage\_path\_planner](https://github.com/nobleo/full_coverage_path_planner) - Spiral plan, good move\_base integration with custom global planner
 * [Fields2Cover](https://github.com/Fields2Cover/Fields2Cover)
 * [slic3r\_coverage\_planner](https://github.com/ClemensElflein/slic3r_coverage_planner/)
+* [ROS2\_Open\ Navigations\ Nav2\ Complete\ Coverage](https://github.com/open-navigation/opennav_coverage)
