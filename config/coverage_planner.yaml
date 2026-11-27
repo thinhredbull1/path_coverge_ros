@@ -1,0 +1,24 @@
+# Load this into the move_base namespace, AFTER your own parameter files:
+#   <rosparam file="$(find path_coverage)/config/coverage_planner.yaml" command="load"/>
+# and remove any other base_global_planner setting.
+base_global_planner: path_coverage/CoveragePathPlanner
+# The plan has to be cropped often. At low rates the robot slows or stops at corners.
+planner_frequency: 5.0
+
+CoveragePathPlanner:
+  search_window: 0.4            # [m] how far ahead the progress is searched, keeps it on the current lane
+  corner_angle: 0.78            # [rad] sharper turns count as corner
+  corner_switch_distance: 0.3   # [m] show the part after a corner from here; keep > xy_goal_tolerance
+  obstacle_check_distance: 0.6  # [m] a detour starts when the current lane is blocked this close ahead
+  rejoin_clearance: 0.3         # [m] free path needed behind an obstacle before rejoining
+  rejoin_radius: 0.25           # [m] detour finished when this close to the rejoin point
+  detour_margin: 0.2            # [m] leave the path this far before the blocked point
+
+# TEB settings for following the path closely (these also affect normal navigation)
+TebLocalPlannerROS:
+  xy_goal_tolerance: 0.08       # must stay below corner_switch_distance
+  yaw_goal_tolerance: 0.3
+  global_plan_viapoint_sep: 0.1 # pull the trajectory onto the global plan
+  weight_viapoint: 10.0
+  max_global_plan_lookahead_dist: 1.0
+  enable_homotopy_class_planning: false

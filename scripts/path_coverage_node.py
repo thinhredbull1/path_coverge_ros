@@ -1,260 +1,590 @@
 #!/usr/bin/env python3
-# -*- coding: iso-8859-15 -*-
+# -*- coding: utf-8 -*-
+import json
 import os
-import rospy
-import rospkg
-import tf
+import subprocess
+import tempfile
+import threading
+from math import atan2, ceil, cos, degrees, hypot, pi, radians, sin
+
 import actionlib
 import numpy as np
-import pdb
-import json
-import tempfile
+import rospkg
+import rospy
 import tf2_ros
-import tf2_geometry_msgs
-from libs.list_helper import *
-from libs.marker_visualization import MarkerVisualization
-from shapely.geometry import Polygon, Point
-from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
 from actionlib_msgs.msg import GoalStatus
-from geometry_msgs.msg import PointStamped, PoseStamped
-from nav_msgs.msg import OccupancyGrid
+from geometry_msgs.msg import PointStamped, PoseStamped, Quaternion
+from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
+from nav_msgs.msg import Path
 from nav_msgs.srv import GetPlan
-from math import *
-from libs.trapezoidal_coverage import calc_path as trapezoid_calc_path
+from shapely.geometry import Polygon
+from std_msgs.msg import Header, Int32
+from tf.transformations import euler_from_quaternion, quaternion_from_euler
+
 from libs.border_drive import border_calc_path
-INSCRIBED_INFLATED_OBSTACLE = 253
+from libs.costmap_cache import CostmapCache
+from libs.list_helper import get_angle_of_longest_side_to_horizontal, rotate_points, rotate_polygon
+from libs.marker_visualization import MarkerVisualization
+from libs.trapezoidal_coverage import calc_path as trapezoid_calc_path
+
+try:
+    from shapely import contains_xy  # shapely >= 2.0
+except ImportError:
+    from shapely.vectorized import contains as contains_xy  # shapely 1.x
+
+# Values accepted on the ~command topic (std_msgs/Int32)
+CMD_STOP = 0        # cancel the running coverage, keep the zone on screen
+CMD_CLEAR_ZONE = 1  # cancel the running coverage and forget the zone/clicked points
+
+DRIVE_DIFF = "diff"
+DRIVE_MECANUM = "mecanum"
+
+PLUGIN_NAME = "path_coverage/CoveragePathPlanner"
+PATH_SPACING = 0.05  # [m] between the poses of a path given to the plugin
+
+
+class CoverageAborted(Exception):
+    """Raised inside the worker thread to unwind a stopped coverage job."""
+
+
+def distance(a, b):
+    return hypot(b[0] - a[0], b[1] - a[1])
+
+
+def bearing(a, b):
+    return atan2(b[1] - a[1], b[0] - a[0])
+
+
+def angle_diff(a, b):
+    return atan2(sin(a - b), cos(a - b))
+
+
+def yaw_to_quaternion(yaw):
+    return Quaternion(*quaternion_from_euler(0, 0, yaw))
+
+
+def split_segment(start, end, max_length):
+    """Points along start->end (excluding start) spaced at most max_length apart."""
+    steps = max(1, int(ceil(distance(start, end) / max_length)))
+    return [(start[0] + (end[0] - start[0]) * i / float(steps),
+             start[1] + (end[1] - start[1]) * i / float(steps))
+            for i in range(1, steps + 1)]
+
 
 class MapDrive(MarkerVisualization):
     def __init__(self):
         rospy.init_node('map_drive')
-        self.rospack = rospkg.RosPack()
         MarkerVisualization.__init__(self)
-        self.lClickPoints = []
-        self.global_frame = "map" # read from "/clicked_point"
-        self.local_costmap = None
-        self.global_costmap = None
+        self.rospack = rospkg.RosPack()
+
         self.robot_width = rospy.get_param("~robot_width", 0.3)
         self.costmap_max_non_lethal = rospy.get_param("~costmap_max_non_lethal", 70)
         self.boustrophedon_decomposition = rospy.get_param("~boustrophedon_decomposition", True)
         self.border_drive = rospy.get_param("~border_drive", False)
         self.base_frame = rospy.get_param("~base_frame", "base_link")
-        rospy.Subscriber("/clicked_point", PointStamped, self.rvizPointReceived)
-        rospy.Subscriber("/move_base/global_costmap/costmap", OccupancyGrid, self.globalCostmapReceived)
-        rospy.Subscriber("/move_base/local_costmap/costmap", OccupancyGrid, self.localCostmapReceived)
+
+        self.drive_type = str(rospy.get_param("~drive_type", DRIVE_DIFF)).strip().lower()
+        if self.drive_type not in (DRIVE_DIFF, DRIVE_MECANUM):
+            raise ValueError("~drive_type must be 'diff' or 'mecanum', got '%s'" % self.drive_type)
+        # mecanum only: "sweep", "current" or a fixed yaw in degrees
+        self.mecanum_heading = str(rospy.get_param("~mecanum_heading", "sweep")).strip().lower()
+        if self.mecanum_heading not in ("sweep", "current"):
+            float(self.mecanum_heading)  # fail at startup on a typo
+
+        self.close_distance = rospy.get_param("~close_distance", 0.25)
+        self.max_segment_length = rospy.get_param("~max_segment_length", 1.0)
+        self.waypoint_min_distance = rospy.get_param("~waypoint_min_distance", 0.05)
+        self.rotate_threshold = rospy.get_param("~rotate_threshold", 0.35)
+        self.max_detour_ratio = rospy.get_param("~max_detour_ratio", 2.0)
+        self.max_detour_extra = rospy.get_param("~max_detour_extra", 1.0)
+        self.plan_tolerance = rospy.get_param("~plan_tolerance", 0.2)
+        # OccupancyGrid costs are 0..100: 99 = inscribed obstacle, 100 = lethal
+        self.path_blocked_cost = rospy.get_param("~path_blocked_cost", 99)
+        self.return_to_start = rospy.get_param("~return_to_start", True)
+        if self.robot_width <= 0 or self.max_segment_length <= 0:
+            raise ValueError("~robot_width and ~max_segment_length must be positive")
+
+        # "plugin": move_base follows the whole path through CoveragePathPlanner
+        # "goals": one goal per point, works with any global planner
+        # "auto": plugin if move_base has it loaded
+        self.follow_mode = str(rospy.get_param("~follow_mode", "auto")).strip().lower()
+        if self.follow_mode not in ("auto", "plugin", "goals"):
+            raise ValueError("~follow_mode must be 'auto', 'plugin' or 'goals'")
+        self.finish_tolerance = rospy.get_param("~finish_tolerance", 0.3)
+        self.path_ack = None
+
+        # lock guards the job state and keeps stop/goal/marker operations atomic
+        self.lock = threading.RLock()
+        self.click_points = []
+        self.job_thread = None
+        self.stop_event = threading.Event()
+
+        self.global_costmap = CostmapCache("/move_base/global_costmap/costmap")
+        self.local_costmap = CostmapCache("/move_base/local_costmap/costmap")
         self.tfBuffer = tf2_ros.Buffer()
-        listener = tf2_ros.TransformListener(self.tfBuffer)
+        self.tfListener = tf2_ros.TransformListener(self.tfBuffer)
+
         self.move_base = actionlib.SimpleActionClient("move_base", MoveBaseAction)
         rospy.loginfo("Waiting for the move_base action server to come up")
         self.move_base.wait_for_server()
         self.move_base_plan = rospy.ServiceProxy('/move_base/make_plan', GetPlan)
         rospy.loginfo("Got move_base action server")
+
+        self.use_plugin = self.detect_plugin()
+        self.path_pub = rospy.Publisher("~coverage_path", Path, queue_size=1, latch=True)
+        rospy.Subscriber("~coverage_path_ack", Header, self.ack_received)
+
         rospy.on_shutdown(self.on_shutdown)
-        rospy.loginfo("Running..")
-    
-    def globalCostmapReceived(self, costmap):
-        self.global_costmap = costmap
-    
-    def localCostmapReceived(self, costmap):
-        self.local_costmap = costmap
-        self.local_costmap_width = costmap.info.width*costmap.info.resolution
-        self.local_costmap_height = costmap.info.height*costmap.info.resolution
-    
-    def rvizPointReceived(self, point):
-        if self.global_costmap is None or self.local_costmap is None:
-            rospy.logerr("No global or local costmap, doing nothing.")
-            return
-        self.lClickPoints.append(point)
-        points = [(p.point.x, p.point.y) for p in self.lClickPoints]
-        self.global_frame = point.header.frame_id
-        if len(self.lClickPoints) > 2:
-            # All points must have same frame_id
-            if len(set([p.header.frame_id for p in self.lClickPoints])) != 1:
-                raise ValueError()
-            points_x = [p.point.x for p in self.lClickPoints]
-            points_y = [p.point.y for p in self.lClickPoints]
-            avg_x_dist = list_avg_dist(points_x)
-            avg_y_dist = list_avg_dist(points_y)
-            dist_x_first_last = abs(points_x[0] - points_x[-1])
-            dist_y_first_last = abs(points_y[0] - points_y[-1])
-            if dist_x_first_last < avg_x_dist/10.0 and dist_y_first_last < avg_y_dist/10.0:
-                # last point is close to maximum, construct polygon
-                rospy.loginfo("Creating polygon %s" % (str(points)))
-                self.visualize_area(points, close=True)
-                if self.boustrophedon_decomposition:
-                    self.do_boustrophedon(Polygon(points), self.global_costmap)
-                else:
-                    self.drive_polygon(Polygon(points))
-                self.visualize_area(points, close=True, show=False)
-                self.lClickPoints = []
+        rospy.Subscriber("/clicked_point", PointStamped, self.rviz_point_received)
+        rospy.Subscriber("~command", Int32, self.command_received)
+        rospy.loginfo("Running in %s mode. Commands on %s: %d = stop, %d = clear zone"
+                      % (self.drive_type, rospy.resolve_name("~command"), CMD_STOP, CMD_CLEAR_ZONE))
+
+    def detect_plugin(self):
+        """
+        Without the plugin, a goal at the end of a path would drive straight
+        there and skip the coverage, so check what move_base really uses.
+        """
+        planner = rospy.get_param("/move_base/base_global_planner", "")
+        loaded = planner == PLUGIN_NAME
+        if self.follow_mode == "plugin" and not loaded:
+            raise RuntimeError("follow_mode is 'plugin' but move_base uses '%s'" % planner)
+        use_plugin = loaded and self.follow_mode != "goals"
+        if use_plugin:
+            frequency = rospy.get_param("/move_base/planner_frequency", 0.0)
+            if frequency < 2.0:
+                rospy.logwarn("move_base planner_frequency is %.1f Hz, use about 5 Hz for smooth following"
+                              % frequency)
+            rospy.loginfo("Following paths with %s" % PLUGIN_NAME)
+        else:
+            rospy.loginfo("Following paths with single goals")
+        return use_plugin
+
+    # ---------------------------------------------------------------- callbacks
+
+    def ack_received(self, msg):
+        self.path_ack = msg.stamp
+
+    def command_received(self, msg):
+        if msg.data == CMD_STOP:
+            rospy.logwarn("Stop requested")
+            self.stop_job()
+        elif msg.data == CMD_CLEAR_ZONE:
+            rospy.logwarn("Clear zone requested")
+            with self.lock:
+                self.stop_job()
+                self.click_points = []
+                self.visualization_cleanup()
+        else:
+            rospy.logwarn("Unknown command %d (%d = stop, %d = clear zone)"
+                          % (msg.data, CMD_STOP, CMD_CLEAR_ZONE))
+
+    def rviz_point_received(self, msg):
+        with self.lock:
+            if self.job_running():
+                rospy.logwarn("Coverage is running, point ignored. Send stop or clear zone first.")
                 return
-        self.visualize_area(points, close=False)
-    
-    def do_boustrophedon(self, poly, costmap):
-        # Store initial position
+            if self.global_costmap.snapshot() is None or self.local_costmap.snapshot() is None:
+                rospy.logerr("No global or local costmap, doing nothing.")
+                return
+            if not self.click_points:
+                self.visualization_cleanup()  # remove leftovers of a stopped job
+                self.global_frame = msg.header.frame_id
+            elif msg.header.frame_id != self.global_frame:
+                rospy.logerr("Point is in frame '%s' but the zone uses '%s', point ignored."
+                             % (msg.header.frame_id, self.global_frame))
+                return
+
+            point = (msg.point.x, msg.point.y)
+            closing = len(self.click_points) >= 3 and distance(point, self.click_points[0]) <= self.close_distance
+            if not closing:
+                self.click_points.append(point)
+                self.visualize_area(self.click_points, close=False)
+                return
+
+            points, self.click_points = self.click_points, []
+            polygon = Polygon(points)
+            if not polygon.is_valid or polygon.area <= 0:
+                rospy.logerr("Zone is self-intersecting or empty, please click it again.")
+                self.visualization_cleanup()
+                return
+            rospy.loginfo("Creating polygon %s" % str(points))
+            self.visualize_area(points, close=True)
+
+            # Coverage runs in its own thread so commands are handled immediately
+            self.stop_event = threading.Event()
+            self.job_thread = threading.Thread(target=self.run_coverage, args=(polygon, self.stop_event))
+            self.job_thread.daemon = True
+            self.job_thread.start()
+
+    def job_running(self):
+        return self.job_thread is not None and self.job_thread.is_alive() and not self.stop_event.is_set()
+
+    def stop_job(self):
+        with self.lock:
+            if self.job_running():
+                self.stop_event.set()
+                # only our own goal, other move_base clients are left alone
+                self.move_base.cancel_goal()
+                self.clear_plugin_path()
+
+    def clear_plugin_path(self):
+        if self.use_plugin:
+            path = Path()
+            path.header.frame_id = self.global_frame
+            path.header.stamp = rospy.Time.now()
+            self.path_pub.publish(path)
+
+    def on_shutdown(self):
+        rospy.loginfo("Stopping coverage")
+        self.stop_job()
+        self.visualization_cleanup()
+
+    # --------------------------------------------------------------- job helpers
+
+    def check_stop(self, stop):
+        if stop.is_set() or rospy.is_shutdown():
+            raise CoverageAborted("stop requested")
+
+    def draw(self, stop, function, *args):
+        """Publish markers only while the job is alive, so a cleared zone stays cleared."""
+        with self.lock:
+            self.check_stop(stop)
+            function(*args)
+
+    def robot_pose(self):
+        """(x, y, yaw) of the robot in the zone frame."""
+        t = self.tfBuffer.lookup_transform(self.global_frame, self.base_frame,
+                                           rospy.Time(0), rospy.Duration(1.0)).transform
+        q = t.rotation
+        yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])[2]
+        return (t.translation.x, t.translation.y, yaw)
+
+    # ---------------------------------------------------------------- planning
+
+    def run_coverage(self, polygon, stop):
         try:
-            initial_pos = self.tfBuffer.lookup_transform(self.global_frame, self.base_frame, rospy.Time(0), rospy.Duration(0.0))
-            initial_x = initial_pos.transform.translation.x
-            initial_y = initial_pos.transform.translation.y
-        except (tf2_ros.LookupException, tf2_ros.ConnectivityException, tf2_ros.ExtrapolationException) as e:
-            rospy.logerr("Failed to get initial position: %s" % str(e))
-            return
-        
-        # Cut polygon area from costmap
-        (minx, miny, maxx, maxy) = poly.bounds
-        rospy.loginfo("Converting costmap at x=%.2f..%.2f, y=%.2f %.2f for Boustrophedon Decomposition" % (minx, maxx, miny, maxy))
-        # Convert to costmap coordinate
-        minx = round((minx-costmap.info.origin.position.x)/costmap.info.resolution)
-        maxx = round((maxx-costmap.info.origin.position.x)/costmap.info.resolution)
-        miny = round((miny-costmap.info.origin.position.y)/costmap.info.resolution)
-        maxy = round((maxy-costmap.info.origin.position.y)/costmap.info.resolution)
-        # Check min/max limits
-        if minx < 0: minx = 0
-        if maxx > costmap.info.width: maxx = costmap.info.width
-        if miny < 0: miny = 0
-        if maxy > costmap.info.height: maxy = costmap.info.height
-        # Transform costmap values to values expected by boustrophedon_decomposition script
-        rows = []
-        for ix in range(int(minx), int(maxx)):
-            column = []
-            for iy in range(int(miny), int(maxy)):
-                x = ix*costmap.info.resolution+costmap.info.origin.position.x
-                y = iy*costmap.info.resolution+costmap.info.origin.position.y
-                data = costmap.data[int(iy*costmap.info.width+ix)]
-                if data == -1 or not poly.contains(Point([x,y])):
-                    # Unknown or not inside polygon: Treat as obstacle
-                    column.append(0)
-                elif data <= self.costmap_max_non_lethal:
-                    # Freespace (non-lethal)
-                    column.append(-1)
-                else:
-                    # Obstacle
-                    column.append(0)
-            rows.append(column)
-        #pdb.set_trace()
-        polygons = []
-        with tempfile.NamedTemporaryFile(delete=False,mode='w') as ftmp:
-            ftmp.write(json.dumps(rows))
+            start_pose = self.robot_pose()
+            if self.boustrophedon_decomposition:
+                cells = self.decompose(polygon)
+            else:
+                cells = [polygon]
+            self.check_stop(stop)
+            self.cover_cells(cells, start_pose, stop)
+            if self.return_to_start:
+                rospy.loginfo("Returning to initial position (%.2f, %.2f)" % start_pose[:2])
+                self.drive_to(start_pose[:2], start_pose[2], stop)
+            rospy.loginfo("Coverage done")
+            self.draw(stop, self.visualization_cleanup)
+        except CoverageAborted as e:
+            rospy.logwarn("Coverage aborted: %s" % e)
+        except Exception as e:
+            rospy.logerr("Coverage failed: %s: %s" % (type(e).__name__, e))
+            with self.lock:
+                if not stop.is_set():
+                    self.move_base.cancel_goal()
+
+    def decompose(self, polygon):
+        """Split the zone into obstacle free cells using the global costmap."""
+        grid = self.global_costmap.snapshot()
+        res = grid.resolution
+        (minx, miny, maxx, maxy) = polygon.bounds
+        col0 = int(np.floor((minx - grid.origin_x) / res))
+        col1 = int(np.ceil((maxx - grid.origin_x) / res))
+        row0 = int(np.floor((miny - grid.origin_y) / res))
+        row1 = int(np.ceil((maxy - grid.origin_y) / res))
+        if col0 < 0 or row0 < 0 or col1 > grid.width or row1 > grid.height:
+            rospy.logwarn("Zone reaches outside the global costmap (%.1f x %.1f m), the outside part is skipped."
+                          % (grid.width * res, grid.height * res))
+        col0, row0 = max(col0, 0), max(row0, 0)
+        col1, row1 = min(col1, grid.width), min(row1, grid.height)
+        if col1 <= col0 or row1 <= row0:
+            rospy.logerr("Zone is completely outside the global costmap.")
+            return []
+
+        # Evaluate every cell at its centre
+        xs, ys = np.meshgrid(grid.origin_x + (np.arange(col0, col1) + 0.5) * res,
+                             grid.origin_y + (np.arange(row0, row1) + 0.5) * res)
+        data = grid.data[row0:row1, col0:col1]
+        # unknown (-1), obstacles and cells outside the polygon count as occupied
+        free = (data >= 0) & (data <= self.costmap_max_non_lethal) & contains_xy(polygon, xs, ys)
+        if not free.any():
+            rospy.logerr("No free space inside the zone.")
+            return []
+        # script expects map[x][y] with -1 = free and 0 = occupied
+        columns = np.where(free.T, -1, 0).tolist()
+
+        script = os.path.join(self.rospack.get_path('path_coverage'), "scripts/boustrophedon_decomposition.rb")
+        with tempfile.NamedTemporaryFile(mode='w', suffix='.json') as ftmp:
+            json.dump(columns, ftmp)
             ftmp.flush()
-            boustrophedon_script = os.path.join(self.rospack.get_path('path_coverage'), "scripts/boustrophedon_decomposition.rb")
-            with os.popen("%s %s" % (boustrophedon_script, ftmp.name)) as fscript:
-                polygons = json.loads(fscript.readline())
-        for poly in polygons:
-            points = [
-                    (
-                    (point[0]+minx)*costmap.info.resolution+costmap.info.origin.position.x,
-                    (point[1]+miny)*costmap.info.resolution+costmap.info.origin.position.y
-                    ) for point in poly]
-            rospy.logdebug("Creating polygon from Boustrophedon Decomposition %s" % (str(points)))
-            self.drive_polygon(Polygon(points))
-        rospy.loginfo("Boustrophedon Decomposition done")
-        
-        # Return to initial position
-        rospy.loginfo("Returning to initial position (%f, %f)" % (initial_x, initial_y))
-        self.next_pos(initial_x, initial_y, 0)  # Assuming 0 orientation for simplicity
-    
-    def next_pos(self, x, y, angle):
-        rospy.loginfo("Moving to (%f, %f, %.0f°)" % (x, y, angle*180/pi))
+            output = subprocess.check_output([script, ftmp.name], universal_newlines=True, timeout=60)
+        if not output.strip():
+            raise RuntimeError("boustrophedon_decomposition.rb returned no result")
+
+        cells = []
+        for cell in json.loads(output):
+            cell_polygon = Polygon([(grid.origin_x + (p[0] + col0 + 0.5) * res,
+                                     grid.origin_y + (p[1] + row0 + 0.5) * res) for p in cell])
+            if cell_polygon.area > 0:
+                cells.append(cell_polygon)
+        rospy.loginfo("Decomposed zone into %d cells" % len(cells))
+        return cells
+
+    def plan_cell(self, cell):
+        """
+        All ways to cover one cell. Each candidate is (path, sweep_yaw): the sweep
+        can start at either side and run in either direction.
+        """
+        angle = get_angle_of_longest_side_to_horizontal(cell)
+        if angle is None:
+            return []
+        angle += pi / 2  # up/down instead of left/right
+        rotated = rotate_polygon(cell, angle)
+        sweep_start, sweep_end = rotate_points([(0.0, 0.0), (0.0, 1.0)], -angle)
+        sweep_yaw = bearing(sweep_start, sweep_end)
+
+        candidates = []
+        for start_top in (False, True):
+            path = trapezoid_calc_path(rotated, self.robot_width, start_top)
+            if not path:
+                continue
+            path = [tuple(p) for p in rotate_points(path, -angle)]
+            candidates.append((path, sweep_yaw))
+            candidates.append((path[::-1], sweep_yaw))
+        return candidates
+
+    def cover_cells(self, cells, start_pose, stop):
+        """Always continue with the cell and entry corner closest to the robot."""
+        remaining = [(cell, c) for cell, c in ((cell, self.plan_cell(cell)) for cell in cells) if c]
+        if not remaining:
+            rospy.logwarn("Nothing to cover, is the zone smaller than robot_width?")
+        while remaining:
+            self.check_stop(stop)
+            position = self.robot_pose()[:2]
+            index, (path, sweep_yaw) = min(
+                ((i, candidate) for i, (_, candidates) in enumerate(remaining) for candidate in candidates),
+                key=lambda item: distance(position, item[1][0][0]))
+            cell = remaining.pop(index)[0]
+            rospy.loginfo("Covering cell, entry %.2f m away, %d left"
+                          % (distance(position, path[0]), len(remaining)))
+            self.cover_cell(cell, path, sweep_yaw, start_pose[2], stop)
+
+    def heading_for_cell(self, sweep_yaw, start_yaw):
+        """Fixed heading used by a mecanum base, None for diff drive."""
+        if self.drive_type != DRIVE_MECANUM:
+            return None
+        if self.mecanum_heading == "current":
+            return start_yaw
+        if self.mecanum_heading == "sweep":
+            # parallel to the sweep lines, whichever direction needs less turning
+            current = self.robot_pose()[2]
+            return min((sweep_yaw, sweep_yaw + pi), key=lambda yaw: abs(angle_diff(yaw, current)))
+        return radians(float(self.mecanum_heading))
+
+    def cover_cell(self, cell, path, sweep_yaw, start_yaw, stop):
+        self.draw(stop, self.visualize_cell, list(cell.exterior.coords))
+        heading = self.heading_for_cell(sweep_yaw, start_yaw)
+        if heading is not None:
+            rospy.loginfo("Holding heading %.0f deg" % degrees(heading))
+
+        paths = [path]
+        if self.border_drive:
+            border = [tuple(p) for p in border_calc_path(cell, self.robot_width)]
+            if border:
+                # start the border loop at the corner closest to the robot
+                position = self.robot_pose()[:2]
+                loop = border[:-1]
+                first = min(range(len(loop)), key=lambda i: distance(position, loop[i]))
+                paths.insert(0, loop[first:] + loop[:first + 1])
+
+        for current_path in paths:
+            self.draw(stop, self.visualize_path, current_path)
+            self.drive_path(current_path, heading, stop)
+            self.draw(stop, self.visualize_path, current_path, False)
+        self.draw(stop, self.visualize_cell, list(cell.exterior.coords), False)
+
+    # ----------------------------------------------------------------- driving
+
+    def drive_path(self, path, heading, stop):
+        # Transit to the entry point: move_base may take any route around obstacles
+        self.drive_to(path[0], heading, stop)
+        if self.use_plugin:
+            self.follow_path(path, heading, stop)
+            return
+        # Coverage lines: short pieces, so move_base stays close to the straight line
+        for start, end in zip(path, path[1:]):
+            for target in split_segment(start, end, self.max_segment_length):
+                self.drive_to(target, heading, stop, nominal_start=start)
+
+    def build_path(self, points, heading):
+        """Dense nav_msgs/Path. heading None: every pose faces along the path."""
+        msg = Path()
+        msg.header.frame_id = self.global_frame
+        msg.header.stamp = rospy.Time.now()
+        corners = [points[0]]
+        for point in points[1:]:
+            if distance(corners[-1], point) > 1e-3:
+                corners.append(point)
+
+        def add(point, yaw):
+            pose = PoseStamped()
+            pose.header.frame_id = self.global_frame
+            pose.pose.position.x, pose.pose.position.y = point[0], point[1]
+            pose.pose.orientation = yaw_to_quaternion(yaw if heading is None else heading)
+            msg.poses.append(pose)
+
+        for start, end in zip(corners, corners[1:]):
+            yaw = bearing(start, end)
+            if not msg.poses:
+                add(start, yaw)
+            for point in split_segment(start, end, PATH_SPACING):
+                add(point, yaw)
+        return msg
+
+    def follow_path(self, points, heading, stop):
+        """One move_base goal for the whole path, the plugin crops it while driving."""
+        msg = self.build_path(points, heading)
+        if not msg.poses:
+            return
+        # diff drive turns on the spot towards the first line before following it. This has to
+        # happen before the path is published: on a closed loop this goal is also the path end
+        if heading is None:
+            first = msg.poses[0].pose.orientation
+            first_yaw = euler_from_quaternion([first.x, first.y, first.z, first.w])[2]
+            pose = self.robot_pose()
+            if abs(angle_diff(first_yaw, pose[2])) > self.rotate_threshold:
+                self.send_goal(pose[0], pose[1], first_yaw, stop)
+
+        with self.lock:
+            self.check_stop(stop)
+            self.path_pub.publish(msg)
+        # the plugin must have the path before the goal arrives, else navfn drives straight to the end
+        deadline = rospy.Time.now() + rospy.Duration(3.0)
+        while self.path_ack != msg.header.stamp:
+            self.check_stop(stop)
+            if rospy.Time.now() > deadline:
+                raise RuntimeError("CoveragePathPlanner did not accept the path")
+            rospy.sleep(0.05)
+
+        end = msg.poses[-1].pose
+        q = end.orientation
+        end_yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])[2]
+        succeeded = self.send_goal(end.position.x, end.position.y, end_yaw, stop)
+        remaining = distance(self.robot_pose(), (end.position.x, end.position.y))
+        if succeeded and remaining > self.finish_tolerance:
+            rospy.logwarn("Path ended %.2f m early, the rest is probably blocked" % remaining)
+        self.clear_plugin_path()
+
+    def drive_to(self, target, heading, stop, nominal_start=None):
+        """
+        Drive to target. heading None means diff drive: face the direction of travel.
+        With nominal_start set this is a coverage line, where long detours are rejected.
+        """
+        self.check_stop(stop)
+        pose = self.robot_pose()
+        if distance(pose, target) < self.waypoint_min_distance:
+            if heading is not None and abs(angle_diff(heading, pose[2])) > self.rotate_threshold:
+                self.send_goal(pose[0], pose[1], heading, stop)
+            return
+        yaw = bearing(pose, target) if heading is None else heading
+
+        plan = self.make_plan(pose, target, yaw)
+        if plan is not None:
+            if not plan:
+                rospy.logwarn("No plan to (%.2f, %.2f), skipping it" % target[:2])
+                return
+            if nominal_start is not None:
+                points = [(p.pose.position.x, p.pose.position.y) for p in plan]
+                length = sum(distance(a, b) for a, b in zip(points, points[1:]))
+                # measured from the real position, which differs after a skipped point
+                direct = distance(pose, target)
+                limit = max(direct * self.max_detour_ratio, direct + self.max_detour_extra)
+                if length > limit:
+                    rospy.logwarn("Plan to (%.2f, %.2f) is %.1f m for a %.1f m move, skipping it"
+                                  % (target[0], target[1], length, direct))
+                    return
+                target = self.clip_to_free_space(pose, points, target)
+                if target is None or distance(pose, target) < self.waypoint_min_distance:
+                    rospy.logwarn("Way is blocked, skipping point")
+                    return
+                if heading is None:
+                    yaw = bearing(pose, target)
+
+        # diff drive turns on the spot first, so the following move is a straight line
+        if heading is None and abs(angle_diff(yaw, pose[2])) > self.rotate_threshold:
+            self.send_goal(pose[0], pose[1], yaw, stop)
+        self.send_goal(target[0], target[1], yaw, stop)
+
+    def make_plan(self, pose, target, yaw):
+        """Poses of the move_base plan, [] if unreachable, None if the service failed."""
+        start = PoseStamped()
+        start.header.frame_id = self.global_frame
+        start.pose.position.x, start.pose.position.y = pose[0], pose[1]
+        start.pose.orientation = yaw_to_quaternion(pose[2])
+        goal = PoseStamped()
+        goal.header.frame_id = self.global_frame
+        goal.pose.position.x, goal.pose.position.y = target[0], target[1]
+        goal.pose.orientation = yaw_to_quaternion(yaw)
+        try:
+            return self.move_base_plan(start, goal, self.plan_tolerance).plan.poses
+        except rospy.ServiceException as e:
+            rospy.logwarn("make_plan failed (%s), sending the goal unchecked" % e)
+            return None
+
+    def clip_to_free_space(self, pose, points, target):
+        """
+        Follow the plan through the local costmap. Returns target if the way is free,
+        else the last free point before the obstacle (None if there is none).
+        """
+        grid = self.local_costmap.snapshot()
+        offset_x, offset_y, offset_yaw = 0.0, 0.0, 0.0
+        if grid.frame_id != self.global_frame:
+            t = self.tfBuffer.lookup_transform(grid.frame_id, self.global_frame,
+                                               rospy.Time(0), rospy.Duration(1.0)).transform
+            q = t.rotation
+            offset_x, offset_y = t.translation.x, t.translation.y
+            offset_yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])[2]
+
+        last_free = None
+        for x, y in points:
+            cost = grid.cost_at(offset_x + x * cos(offset_yaw) - y * sin(offset_yaw),
+                                offset_y + x * sin(offset_yaw) + y * cos(offset_yaw))
+            if cost is None:
+                break  # left the local costmap, nothing known beyond
+            if cost >= self.path_blocked_cost:
+                if distance(pose, (x, y)) <= 2 * grid.resolution:
+                    continue  # robot already stands next to an obstacle
+                return last_free
+            last_free = (x, y)
+        return target
+
+    def send_goal(self, x, y, yaw, stop):
         goal = MoveBaseGoal()
-        angle_quat = tf.transformations.quaternion_from_euler(0, 0, angle)
         goal.target_pose.header.frame_id = self.global_frame
         goal.target_pose.header.stamp = rospy.Time.now()
         goal.target_pose.pose.position.x = x
         goal.target_pose.pose.position.y = y
-        goal.target_pose.pose.orientation.x = angle_quat[0]
-        goal.target_pose.pose.orientation.y = angle_quat[1]
-        goal.target_pose.pose.orientation.z = angle_quat[2]
-        goal.target_pose.pose.orientation.w = angle_quat[3]
-        self.move_base.send_goal(goal)
-        self.move_base.wait_for_result()
-        if self.move_base.get_state() == GoalStatus.SUCCEEDED:
-            rospy.loginfo("The base moved to (%f, %f)" % (x, y))
-        else:
-            rospy.logerr("The base failed moving to (%f, %f)" % (x, y))
-    
-    def on_shutdown(self):
-        rospy.loginfo("Canceling all goals")
-        self.visualization_cleanup()
-        self.move_base.cancel_all_goals()
-    
-    def get_closes_possible_goal(self, pos_last, pos_next, angle, tolerance):
-        angle_quat = tf.transformations.quaternion_from_euler(0, 0, angle)
-        start = PoseStamped()
-        start.header.frame_id = self.global_frame
-        start.pose.position.x = pos_last[0]
-        start.pose.position.y = pos_last[1]
-        start.pose.orientation.x = angle_quat[0]
-        start.pose.orientation.y = angle_quat[1]
-        start.pose.orientation.z = angle_quat[2]
-        start.pose.orientation.w = angle_quat[3]
-        goal = PoseStamped()
-        goal.header.frame_id = self.global_frame
-        goal.pose.position.x = pos_next[0]
-        goal.pose.position.y = pos_next[1]
-        goal.pose.orientation.x = angle_quat[0]
-        goal.pose.orientation.y = angle_quat[1]
-        goal.pose.orientation.z = angle_quat[2]
-        goal.pose.orientation.w = angle_quat[3]
-        plan = self.move_base_plan(start, goal, tolerance).plan
-        if len(plan.poses) == 0:
-            return None
-        closest = None
-        for pose in plan.poses:
-            pose.header.stamp = rospy.Time(0) # time for lookup does not need to be exact since we are stopped
-            local_pose = self.tfBuffer.transform(pose, self.local_costmap.header.frame_id)
-            cellx = round((local_pose.pose.position.x-self.local_costmap.info.origin.position.x)/self.local_costmap.info.resolution)
-            celly = round((local_pose.pose.position.y-self.local_costmap.info.origin.position.y)/self.local_costmap.info.resolution)
-            cellidx = int(celly*self.local_costmap.info.width+cellx)
-            if cellidx < 0 or cellidx >= len(self.local_costmap.data):
-                rospy.logwarn("get_closes_possible_goal landed outside costmap, returning original goal.")
-                return pos_next
-            cost = self.local_costmap.data[cellidx]
-            if (cost >= INSCRIBED_INFLATED_OBSTACLE):
-                break
-            closest = pose
-        return (closest.pose.position.x, closest.pose.position.y)
-    
-    def drive_path(self, path):
-        self.visualize_path(path)
-        initial_pos = self.tfBuffer.lookup_transform(self.global_frame, self.base_frame, rospy.Time(0), rospy.Duration(0.0))
-        path.insert(0, (initial_pos.transform.translation.x, initial_pos.transform.translation.y))
-        for pos_last,pos_next in pairwise(path):
-            if rospy.is_shutdown(): return
-            pos_diff = np.array(pos_next)-np.array(pos_last)
-            # angle from last to current position
-            angle = atan2(pos_diff[1], pos_diff[0])
-            if abs(pos_diff[0]) < self.local_costmap_width/2.0 and abs(pos_diff[1]) < self.local_costmap_height/2.0:
-                # goal is visible in local costmap, check path is clear
-                tolerance = min(pos_diff[0], pos_diff[1])
-                closest = self.get_closes_possible_goal(pos_last, pos_next, angle, tolerance)
-                if closest is None:
-                    continue
-                pos_next = closest
-                self.next_pos(pos_last[0], pos_last[1], angle) # rotate in direction of next goal
-                self.next_pos(pos_next[0], pos_next[1], angle)
-        self.visualize_path(path, False)
-    
-    def drive_polygon(self, polygon):
-        self.visualize_cell(polygon.exterior.coords[:])
-        # Align longest side of the polygon to the horizontal axis
-        angle = get_angle_of_longest_side_to_horizontal(polygon)
-        if angle == None:
-            rospy.logwarn("Can not return polygon")
-            return
-        angle+=pi/2 # up/down instead of left/right
-        poly_rotated = rotate_polygon(polygon, angle)
-        rospy.logdebug("Rotated polygon by %.0f°: %s" % (angle*180/pi, str(poly_rotated.exterior.coords[:])))
-        if self.border_drive:
-            path_rotated = border_calc_path(poly_rotated, self.robot_width)
-            path = rotate_points(path_rotated, -angle)
-            self.drive_path(path)
-        # run
-        path_rotated = trapezoid_calc_path(poly_rotated, self.robot_width)
-        path = rotate_points(path_rotated, -angle)
-        self.drive_path(path)
-        # cleanup
-        self.visualize_cell(polygon.exterior.coords[:], False)
-        rospy.logdebug("Polygon done")
+        goal.target_pose.pose.orientation = yaw_to_quaternion(yaw)
+        # under the lock a stop can not slip in between the check and the send
+        with self.lock:
+            self.check_stop(stop)
+            rospy.loginfo("Moving to (%.2f, %.2f, %.0f deg)" % (x, y, degrees(yaw)))
+            self.move_base.send_goal(goal)
+
+        while not self.move_base.wait_for_result(rospy.Duration(0.1)):
+            self.check_stop(stop)
+        self.check_stop(stop)
+
+        state = self.move_base.get_state()
+        if state in (GoalStatus.PREEMPTED, GoalStatus.RECALLED):
+            # e.g. a 2D Nav Goal from RViz: do not fight for control of the robot
+            raise CoverageAborted("goal was cancelled or replaced by someone else")
+        if state != GoalStatus.SUCCEEDED:
+            rospy.logerr("The base failed moving to (%.2f, %.2f)" % (x, y))
+        return state == GoalStatus.SUCCEEDED
+
 
 if __name__ == "__main__":
-    p = MapDrive()
+    MapDrive()
     rospy.spin()

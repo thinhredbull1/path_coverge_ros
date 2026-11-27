@@ -68,7 +68,13 @@
 	<exec_depend>geometry_msgs</exec_depend>
 	<exec_depend>move_base_msgs</exec_depend>
 	<exec_depend>actionlib_msgs</exec_depend>
-	<exec_depend>nav_msgs.msg</exec_depend>
+	<exec_depend>map_msgs</exec_depend>
+	<depend>roscpp</depend>
+	<depend>nav_core</depend>
+	<depend>costmap_2d</depend>
+	<depend>pluginlib</depend>
+	<exec_depend>navfn</exec_depend>
+	<exec_depend>tf2_ros</exec_depend>
 	<exec_depend>python-numpy</exec_depend>
 	<exec_depend>python-shapely</exec_depend>
 	<exec_depend>tf</exec_depend>
@@ -76,6 +82,7 @@
 
 	<!-- The export tag contains other, unspecified, tags -->
 	<export>
+		<nav_core plugin="${prefix}/coverage_path_planner_plugin.xml"/>
 		<!-- Other tools can request additional information be placed here -->
 
 	</export>

@@ -16,6 +16,7 @@ def calc_path(poly, robot_width, bStartTop=False):
 	ret = []
 	up = False
 	pos_next = None
+	last_x = None
 
 	# Decrease width to integer number of runs
 	poly_width = poly.bounds[2]-poly.bounds[0]
@@ -40,8 +41,11 @@ def calc_path(poly, robot_width, bStartTop=False):
 		return ret
 
 	for x in np.arange(poly_inner.bounds[0], poly_inner.bounds[2]+plow_width, plow_width):
-		# Correct rounding errors
-		if x > poly_inner.bounds[2]: x = poly_inner.bounds[2]
+		# Correct rounding errors. Stay slightly inside, a line exactly on a rotated
+		# edge may not intersect it and the outer lanes would get lost
+		x = min(max(x, poly_inner.bounds[0]+1e-6), poly_inner.bounds[2]-1e-6)
+		if last_x is not None and x - last_x < 1e-4: continue
+		last_x = x
 
 		# Get both intersections of current x with y
 		intersections_y = None
@@ -63,7 +67,7 @@ def calc_path(poly, robot_width, bStartTop=False):
 			y1 = intersections_y[0]
 			ret.append([x, y1])
 		else:
-			(y1, y2) = intersections_y 
+			(y1, y2) = (intersections_y[0], intersections_y[-1])
 
 			for i in range(2): # One to follow the current plow, one to drive to the next plow
 				if i == 1:

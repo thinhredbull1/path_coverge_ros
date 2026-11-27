@@ -10,6 +10,9 @@ def border_calc_path(poly, width, bStartTop=False):
 	# Border path is polygon reduced by width
 	poly_inner = poly.buffer(-width/2.0)
 
+	if poly_inner.is_empty or not isinstance(poly_inner, Polygon):
+		return [] # too narrow, or split into several parts
+
 	(minx, miny, maxx, maxy) = poly_inner.bounds
 	lower_left_edge = [minx, miny]
 	top_left_edge = [minx, maxy]

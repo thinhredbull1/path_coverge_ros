@@ -8,19 +8,14 @@ from geometry_msgs.msg import Point
 
 class MarkerVisualization:
 	def __init__(self):
-		self.last_points = {}
-		self.last_path = None
 		self.pub_marker = rospy.Publisher("path_coverage_marker", Marker, queue_size=16)
 		self.global_frame = rospy.get_param('~global_frame','map')
 	
 	def visualization_cleanup(self):
-		for id, points in self.last_points.items():
-			if points is not None:
-				self.visualize_trapezoid(points, id=id, show=False)
-			self.last_points = {}
-		if self.last_path is not None:
-			self.visualize_path(self.last_path, False)
-			self.last_path = None
+		msg = Marker()
+		msg.header.frame_id = self.global_frame
+		msg.action = 3 # DELETEALL
+		self.pub_marker.publish(msg)
 
 	def visualize_cell(self, points, show=True, close=True):
 		self.visualize_trapezoid(points, show, close)
@@ -30,8 +25,6 @@ class MarkerVisualization:
 
 	def visualize_trapezoid(self, points, show=True, close=True, id=0, red=0.0, green=0.0, blue=1.0):
 		if len(points) < 2: return
-
-		self.last_points[id] = points if show else None
 
 		msg = Marker()
 		msg.header.frame_id = self.global_frame
@@ -52,7 +45,7 @@ class MarkerVisualization:
 		msg.color.b = blue
 		msg.color.a = 1.0
 		if close:
-			points = points + [points[0]]
+			points = list(points) + [points[0]]
 		for point in points:
 			point_msg = Point()
 			point_msg.x = point[0]
@@ -62,7 +55,6 @@ class MarkerVisualization:
 
 	def visualize_path(self, path, show=True):
 		i = 0
-		self.last_path = path if show else None
 		for pos_last,pos_cur in pairwise(path):
 			msg = Marker()
 			msg.header.frame_id = self.global_frame

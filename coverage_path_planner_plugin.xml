@@ -1,0 +1,6 @@
+<library path="lib/libcoverage_path_planner">
+  <class name="path_coverage/CoveragePathPlanner" type="path_coverage::CoveragePathPlanner"
+         base_class_type="nav_core::BaseGlobalPlanner">
+    <description>Gives the local planner the coverage path, cropped at the robot position. Other goals use navfn.</description>
+  </class>
+</library>

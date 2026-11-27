@@ -1,0 +1,9 @@
+# Load after coverage_planner.yaml for a differential drive robot
+TebLocalPlannerROS:
+  max_vel_y: 0.0
+  acc_lim_y: 0.0
+  max_vel_x_backwards: 0.05     # small backward moves for tight lane changes
+  max_vel_theta: 0.8
+  acc_lim_theta: 1.5
+  weight_kinematics_nh: 1000.0  # no sideways motion, low values give wide loops at lane changes
+  weight_kinematics_forward_drive: 1.0

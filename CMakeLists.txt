@@ -12,6 +12,11 @@ find_package(catkin REQUIRED COMPONENTS
   std_msgs
   geometry_msgs
   message_generation
+  roscpp
+  nav_core
+  costmap_2d
+  pluginlib
+  nav_msgs
 )
 
 ## System dependencies are found with CMake's conventions
@@ -106,7 +111,9 @@ generate_messages(
 catkin_package(
 #  INCLUDE_DIRS include
 #  LIBRARIES path_coverage
-  CATKIN_DEPENDS message_runtime
+  CATKIN_DEPENDS message_runtime roscpp nav_core costmap_2d pluginlib nav_msgs geometry_msgs std_msgs
+  INCLUDE_DIRS include
+  LIBRARIES coverage_path_planner
 #  DEPENDS system_lib
 )
 
@@ -117,9 +124,16 @@ catkin_package(
 ## Specify additional locations of header files
 ## Your package locations should be listed before other locations
 include_directories(
-# include
+  include
   ${catkin_INCLUDE_DIRS}
 )
+
+## Global planner plugin for move_base
+add_library(coverage_path_planner src/coverage_path_planner.cpp)
+target_link_libraries(coverage_path_planner ${catkin_LIBRARIES})
+
+install(TARGETS coverage_path_planner LIBRARY DESTINATION ${CATKIN_PACKAGE_LIB_DESTINATION})
+install(FILES coverage_path_planner_plugin.xml DESTINATION ${CATKIN_PACKAGE_SHARE_DESTINATION})
 
 ## Declare a C++ library
 # add_library(${PROJECT_NAME}

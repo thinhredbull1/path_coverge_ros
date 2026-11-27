@@ -1,0 +1,13 @@
+# Load after coverage_planner.yaml when drive_type is mecanum
+TebLocalPlannerROS:
+  max_vel_x: 0.2
+  max_vel_y: 0.2
+  acc_lim_y: 0.4
+  max_vel_x_backwards: 0.15     # lanes are driven backwards too, check rear sensing
+  max_vel_theta: 0.2            # slow turning keeps the heading steady
+  acc_lim_theta: 0.3
+  max_global_plan_lookahead_dist: 0.4
+  weight_viapoint: 20.0
+  weight_kinematics_nh: 0.01    # higher values make TEB turn into the driving direction
+  weight_kinematics_forward_drive: 0.0
+  global_plan_overwrite_orientation: false  # keep the heading of the coverage path
