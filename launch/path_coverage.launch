@@ -17,7 +17,7 @@
 		<!-- Drive around the cell first -->
 		<param name="border_drive" value="$(arg border_drive)"/>
 		<!-- Width of each path -->
-		<param name="robot_width" value="0.2"/>
+		<param name="robot_width" value="0.4"/>
 		<!-- Maximum costmap value to consider free -->
 		<param name="costmap_max_non_lethal" value="70"/>
 		<!-- The robots base frame -->
@@ -35,5 +35,7 @@
 		<param name="max_detour_extra" value="1.0"/>
 		<!-- Drive back to the start position when finished -->
 		<param name="return_to_start" value="true"/>
+		<!-- Give up on a goal if the robot moves less than 0.15 m in this time [s], 0 = never -->
+		<param name="stall_timeout" value="25.0"/>
 	</node>
 </launch>

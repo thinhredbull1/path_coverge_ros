@@ -1,5 +1,13 @@
 # Load after coverage_planner.yaml when drive_type is mecanum
+
+# Keep obstacle_clearance >= half the TEB footprint width + min_obstacle_dist (0.2 + 0.1).
+# path_coverage_node and the planner plugin both read this value.
+CoveragePathPlanner:
+  obstacle_clearance: 0.30      # [m] robot centre to obstacle on coverage paths, 0 = off
+
 TebLocalPlannerROS:
+  min_obstacle_dist: 0.1        # [m] from the footprint, replaces 0.2 of the base config
+  inflation_dist: 0.15
   max_vel_x: 0.2
   max_vel_y: 0.2
   acc_lim_y: 0.4

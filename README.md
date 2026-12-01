@@ -74,6 +74,7 @@ The yaml files contain TEB settings which also change normal navigation. They we
 * Topics: `/path_coverage/coverage_path` (nav_msgs/Path) and the cropped plan on `/move_base/CoveragePathPlanner/plan` (show it in RViz).
 * Obstacles: if the current lane is blocked within `obstacle_check_distance`, the plugin follows it up to `detour_margin` before the obstacle, then uses navfn to rejoin the path behind it. The skipped part is not revisited. Tight places can make the local planner give up on the rest of a cell.
 * With TEB, `min_obstacle_dist` and `footprint_model` decide how close to obstacles the robot can cover.
+* Clearance: `CoveragePathPlanner/obstacle_clearance` in `config/coverage_planner_<drive_type>.yaml` is the minimum distance from the robot centre to an obstacle cell. The node cuts closer parts out of coverage paths, both when planning and again before driving each path, and the plugin treats them as blocked (minus `blocked_tolerance`). Keep it at least as large as TEB's footprint inscribed radius plus `min_obstacle_dist`, and change both together. The cut parts are not covered. Transit moves and navfn detours are not checked. The node gives up on a goal if the robot moves less than 0.15 m within `~stall_timeout` (25 s, 0 = never). Changes need a restart of `move_base` and the node; changes to the plugin also need `catkin build path_coverage`.
 
 ## ROS2 Version
 See [BirfenArge/path_coverage](https://github.com/BirfenArge/path_coverage)

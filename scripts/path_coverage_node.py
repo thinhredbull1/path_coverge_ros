@@ -5,6 +5,7 @@ import os
 import subprocess
 import tempfile
 import threading
+import traceback
 from math import atan2, ceil, cos, degrees, hypot, pi, radians, sin
 
 import actionlib
@@ -17,15 +18,16 @@ from geometry_msgs.msg import PointStamped, PoseStamped, Quaternion
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
 from nav_msgs.msg import Path
 from nav_msgs.srv import GetPlan
-from shapely.geometry import Polygon
+from shapely.geometry import Point, Polygon
 from std_msgs.msg import Header, Int32
 from tf.transformations import euler_from_quaternion, quaternion_from_euler
 
 from libs.border_drive import border_calc_path
+from libs.clearance import path_length, transformed_check, trim_path
 from libs.costmap_cache import CostmapCache
 from libs.list_helper import get_angle_of_longest_side_to_horizontal, rotate_points, rotate_polygon
 from libs.marker_visualization import MarkerVisualization
-from libs.trapezoidal_coverage import calc_path as trapezoid_calc_path
+from libs.trapezoidal_coverage import calc_paths as trapezoid_calc_paths
 
 try:
     from shapely import contains_xy  # shapely >= 2.0
@@ -41,6 +43,7 @@ DRIVE_MECANUM = "mecanum"
 
 PLUGIN_NAME = "path_coverage/CoveragePathPlanner"
 PATH_SPACING = 0.05  # [m] between the poses of a path given to the plugin
+STALL_DISTANCE = 0.15  # [m] moving less than this within ~stall_timeout counts as stuck
 
 
 class CoverageAborted(Exception):
@@ -111,6 +114,8 @@ class MapDrive(MarkerVisualization):
         if self.follow_mode not in ("auto", "plugin", "goals"):
             raise ValueError("~follow_mode must be 'auto', 'plugin' or 'goals'")
         self.finish_tolerance = rospy.get_param("~finish_tolerance", 0.3)
+        # give up on a goal if the robot does not get anywhere for this long, 0 = never
+        self.stall_timeout = rospy.get_param("~stall_timeout", 25.0)
         self.path_ack = None
 
         # lock guards the job state and keeps stop/goal/marker operations atomic
@@ -131,6 +136,7 @@ class MapDrive(MarkerVisualization):
         rospy.loginfo("Got move_base action server")
 
         self.use_plugin = self.detect_plugin()
+        self.obstacle_clearance = self.read_clearance()
         self.path_pub = rospy.Publisher("~coverage_path", Path, queue_size=1, latch=True)
         rospy.Subscriber("~coverage_path_ack", Header, self.ack_received)
 
@@ -159,6 +165,36 @@ class MapDrive(MarkerVisualization):
         else:
             rospy.loginfo("Following paths with single goals")
         return use_plugin
+
+    def read_clearance(self):
+        """
+        Minimum distance from the robot centre to an obstacle on coverage paths. It is read
+        from the move_base namespace so this node and the planner plugin use the same value.
+        """
+        clearance = float(rospy.get_param("/move_base/CoveragePathPlanner/obstacle_clearance", 0.0))
+        if clearance <= 0:
+            rospy.logwarn("/move_base/CoveragePathPlanner/obstacle_clearance is not set, "
+                          "the clearance check is off")
+            return 0.0
+        rospy.loginfo("Keeping coverage paths %.2f m away from obstacles" % clearance)
+
+        if "TebLocalPlanner" in rospy.get_param("/move_base/base_local_planner", ""):
+            teb = rospy.get_param("/move_base/TebLocalPlannerROS", {})
+            model = teb.get("footprint_model", {})
+            radius = None
+            if model.get("type") == "circular":
+                radius = model.get("radius")
+            elif model.get("type") == "polygon":
+                corners = [tuple(v) for v in model.get("vertices", [])]
+                if len(corners) >= 3:
+                    robot = Polygon(corners)
+                    radius = robot.exterior.distance(Point(0.0, 0.0))
+            if radius is not None:
+                wanted = radius + teb.get("min_obstacle_dist", 0.5)
+                if clearance < wanted - 1e-3:
+                    rospy.logwarn("obstacle_clearance %.2f m is less than TEB asks for (footprint %.2f m "
+                                  "+ min_obstacle_dist), use at least %.2f m" % (clearance, radius, wanted))
+        return clearance
 
     # ---------------------------------------------------------------- callbacks
 
@@ -260,6 +296,31 @@ class MapDrive(MarkerVisualization):
         yaw = euler_from_quaternion([q.x, q.y, q.z, q.w])[2]
         return (t.translation.x, t.translation.y, yaw)
 
+    # --------------------------------------------------------------- clearance
+
+    def grid_offset(self, grid):
+        """Transform from the zone frame into the frame of a costmap."""
+        if grid.frame_id == self.global_frame:
+            return (0.0, 0.0, 0.0)
+        t = self.tfBuffer.lookup_transform(grid.frame_id, self.global_frame,
+                                           rospy.Time(0), rospy.Duration(1.0)).transform
+        q = t.rotation
+        return (t.translation.x, t.translation.y, euler_from_quaternion([q.x, q.y, q.z, q.w])[2])
+
+    def clearance_check(self, *costmaps):
+        """is_clear((x, y)) against the current content of all given costmaps."""
+        checks = []
+        for costmap in costmaps:
+            grid = costmap.snapshot()
+            checks.append(transformed_check(grid, self.obstacle_clearance, *self.grid_offset(grid)))
+        return lambda point: all(check(point) for check in checks)
+
+    def clear_pieces(self, path, is_clear):
+        """The parts of a path which keep the obstacle clearance."""
+        if self.obstacle_clearance <= 0:
+            return [path]
+        return trim_path(path, is_clear, max_join=2.5 * self.robot_width, step=PATH_SPACING)
+
     # ---------------------------------------------------------------- planning
 
     def run_coverage(self, polygon, stop):
@@ -323,52 +384,110 @@ class MapDrive(MarkerVisualization):
             raise RuntimeError("boustrophedon_decomposition.rb returned no result")
 
         cells = []
-        for cell in json.loads(output):
-            cell_polygon = Polygon([(grid.origin_x + (p[0] + col0 + 0.5) * res,
-                                     grid.origin_y + (p[1] + row0 + 0.5) * res) for p in cell])
-            if cell_polygon.area > 0:
-                cells.append(cell_polygon)
+        for i, cell in enumerate(json.loads(output)):
+
+            if not cell or len(cell) < 3:
+                rospy.logwarn("Invalid cell %d: insufficient points", i)
+                continue
+
+            cell_polygon = Polygon([
+                (
+                    grid.origin_x + (p[0] + col0 + 0.5) * res,
+                    grid.origin_y + (p[1] + row0 + 0.5) * res
+                )
+                for p in cell
+            ])
+
+            if cell_polygon.is_empty:
+                continue
+
+            if not cell_polygon.is_valid:
+                rospy.logwarn("Invalid polygon geometry in cell %d", i)
+                continue
+
+            if cell_polygon.area <= 0:
+                continue
+
+            cells.append(cell_polygon)
         rospy.loginfo("Decomposed zone into %d cells" % len(cells))
         return cells
 
-    def plan_cell(self, cell):
+    def plan_cell(self, cell, is_clear=None):
         """
-        All ways to cover one cell. Each candidate is (path, sweep_yaw): the sweep
-        can start at either side and run in either direction.
+        The regions of one cell, usually just one. Each region has to be covered and is a list
+        of candidates (path, sweep_yaw): the sweep can start at either side and run in either
+        direction.
         """
         angle = get_angle_of_longest_side_to_horizontal(cell)
         if angle is None:
+            rospy.logwarn("Cell has no valid longest side")
             return []
         angle += pi / 2  # up/down instead of left/right
+
         rotated = rotate_polygon(cell, angle)
         sweep_start, sweep_end = rotate_points([(0.0, 0.0), (0.0, 1.0)], -angle)
         sweep_yaw = bearing(sweep_start, sweep_end)
 
-        candidates = []
-        for start_top in (False, True):
-            path = trapezoid_calc_path(rotated, self.robot_width, start_top)
-            if not path:
-                continue
-            path = [tuple(p) for p in rotate_points(path, -angle)]
-            candidates.append((path, sweep_yaw))
-            candidates.append((path[::-1], sweep_yaw))
-        return candidates
+        def candidates(paths):
+            result = []
+            for path in paths:
+                result.append((path, sweep_yaw))
+                result.append((path[::-1], sweep_yaw))
+            return result
+
+        def world_paths(start_top):
+            result = []
+            for path in trapezoid_calc_paths(rotated, self.robot_width, start_top):
+                path = [tuple(p) for p in rotate_points(path, -angle)]
+                if len(path) < 2 or not np.all(np.isfinite(path)):
+                    continue
+                result.extend([path] if is_clear is None else self.clear_pieces(path, is_clear))
+            return result
+
+        bottom = world_paths(False)
+        top = world_paths(True)
+        if len(bottom) == 1 and len(top) == 1:
+            regions = [candidates(bottom + top)]
+        else:
+            # several regions: each one only needs to be driven once
+            regions = [candidates([path]) for path in bottom]
+        return [region for region in regions if region]
 
     def cover_cells(self, cells, start_pose, stop):
-        """Always continue with the cell and entry corner closest to the robot."""
-        remaining = [(cell, c) for cell, c in ((cell, self.plan_cell(cell)) for cell in cells) if c]
+        """Always continue with the region and entry corner closest to the robot."""
+        remaining = []  # (cell number, cell, candidates)
+        is_clear = self.clearance_check(self.global_costmap) if self.obstacle_clearance > 0 else None
+        for i, cell in enumerate(cells):
+            try:
+                regions = self.plan_cell(cell, is_clear)
+            except Exception:
+                rospy.logerr("Skipping cell %d, planning failed:\n%s" % (i, traceback.format_exc()))
+                continue
+            if not regions:
+                rospy.logwarn("Skipping cell %d (%.2f m^2), too small or too close to obstacles"
+                              % (i, cell.area))
+                continue
+            if len(regions) > 1:
+                rospy.loginfo("Cell %d is covered in %d parts" % (i, len(regions)))
+            remaining.extend((i, cell, region) for region in regions)
+
         if not remaining:
             rospy.logwarn("Nothing to cover, is the zone smaller than robot_width?")
+
+        border_done = set()
         while remaining:
             self.check_stop(stop)
             position = self.robot_pose()[:2]
             index, (path, sweep_yaw) = min(
-                ((i, candidate) for i, (_, candidates) in enumerate(remaining) for candidate in candidates),
+                ((i, candidate) for i, (_, _, candidates) in enumerate(remaining)
+                 for candidate in candidates),
                 key=lambda item: distance(position, item[1][0][0]))
-            cell = remaining.pop(index)[0]
-            rospy.loginfo("Covering cell, entry %.2f m away, %d left"
-                          % (distance(position, path[0]), len(remaining)))
-            self.cover_cell(cell, path, sweep_yaw, start_pose[2], stop)
+            number, cell = remaining.pop(index)[:2]
+            rospy.loginfo("Covering cell %d, entry %.2f m away, %d parts left"
+                          % (number, distance(position, path[0]), len(remaining)))
+            self.cover_cell(cell, path, sweep_yaw, start_pose[2], stop,
+                            drive_border=number not in border_done)
+            border_done.add(number)
 
     def heading_for_cell(self, sweep_yaw, start_yaw):
         """Fixed heading used by a mecanum base, None for diff drive."""
@@ -382,14 +501,14 @@ class MapDrive(MarkerVisualization):
             return min((sweep_yaw, sweep_yaw + pi), key=lambda yaw: abs(angle_diff(yaw, current)))
         return radians(float(self.mecanum_heading))
 
-    def cover_cell(self, cell, path, sweep_yaw, start_yaw, stop):
+    def cover_cell(self, cell, path, sweep_yaw, start_yaw, stop, drive_border=True):
         self.draw(stop, self.visualize_cell, list(cell.exterior.coords))
         heading = self.heading_for_cell(sweep_yaw, start_yaw)
         if heading is not None:
             rospy.loginfo("Holding heading %.0f deg" % degrees(heading))
 
         paths = [path]
-        if self.border_drive:
+        if self.border_drive and drive_border:
             border = [tuple(p) for p in border_calc_path(cell, self.robot_width)]
             if border:
                 # start the border loop at the corner closest to the robot
@@ -398,23 +517,42 @@ class MapDrive(MarkerVisualization):
                 first = min(range(len(loop)), key=lambda i: distance(position, loop[i]))
                 paths.insert(0, loop[first:] + loop[:first + 1])
 
-        for current_path in paths:
-            self.draw(stop, self.visualize_path, current_path)
-            self.drive_path(current_path, heading, stop)
-            self.draw(stop, self.visualize_path, current_path, False)
+        for planned in paths:
+            # obstacles may have changed since planning, check again with the latest costmaps
+            pieces = [planned]
+            if self.obstacle_clearance > 0:
+                is_clear = self.clearance_check(self.global_costmap, self.local_costmap)
+                pieces = self.clear_pieces(planned, is_clear)
+                cut = path_length(planned) - sum(path_length(p) for p in pieces)
+                if not pieces:
+                    rospy.logwarn("Whole path is too close to obstacles, skipping it")
+                elif cut > 0.2:
+                    rospy.logwarn("Leaving out about %.1f m of the path, too close to obstacles" % cut)
+            for current_path in pieces:
+                self.draw(stop, self.visualize_path, current_path)
+                self.drive_path(current_path, heading, stop)
+                self.draw(stop, self.visualize_path, current_path, False)
         self.draw(stop, self.visualize_cell, list(cell.exterior.coords), False)
 
     # ----------------------------------------------------------------- driving
 
     def drive_path(self, path, heading, stop):
         # Transit to the entry point: move_base may take any route around obstacles
-        self.drive_to(path[0], heading, stop)
+        reached = self.drive_to(path[0], heading, stop)
+        if not reached and distance(self.robot_pose(), path[0]) > self.finish_tolerance:
+            rospy.logwarn("Could not reach the start of this path, skipping it")
+            return
         if self.use_plugin:
             self.follow_path(path, heading, stop)
             return
         # Coverage lines: short pieces, so move_base stays close to the straight line
         for start, end in zip(path, path[1:]):
             for target in split_segment(start, end, self.max_segment_length):
+                if self.obstacle_clearance > 0 and \
+                        not self.clearance_check(self.global_costmap, self.local_costmap)(target):
+                    rospy.logwarn("Point (%.2f, %.2f) is now too close to an obstacle, skipping it"
+                                  % target[:2])
+                    continue
                 self.drive_to(target, heading, stop, nominal_start=start)
 
     def build_path(self, points, heading):
@@ -480,20 +618,21 @@ class MapDrive(MarkerVisualization):
         """
         Drive to target. heading None means diff drive: face the direction of travel.
         With nominal_start set this is a coverage line, where long detours are rejected.
+        Returns False if the target was skipped or not reached.
         """
         self.check_stop(stop)
         pose = self.robot_pose()
         if distance(pose, target) < self.waypoint_min_distance:
             if heading is not None and abs(angle_diff(heading, pose[2])) > self.rotate_threshold:
-                self.send_goal(pose[0], pose[1], heading, stop)
-            return
+                return self.send_goal(pose[0], pose[1], heading, stop)
+            return True
         yaw = bearing(pose, target) if heading is None else heading
 
         plan = self.make_plan(pose, target, yaw)
         if plan is not None:
             if not plan:
                 rospy.logwarn("No plan to (%.2f, %.2f), skipping it" % target[:2])
-                return
+                return False
             if nominal_start is not None:
                 points = [(p.pose.position.x, p.pose.position.y) for p in plan]
                 length = sum(distance(a, b) for a, b in zip(points, points[1:]))
@@ -503,18 +642,18 @@ class MapDrive(MarkerVisualization):
                 if length > limit:
                     rospy.logwarn("Plan to (%.2f, %.2f) is %.1f m for a %.1f m move, skipping it"
                                   % (target[0], target[1], length, direct))
-                    return
+                    return False
                 target = self.clip_to_free_space(pose, points, target)
                 if target is None or distance(pose, target) < self.waypoint_min_distance:
                     rospy.logwarn("Way is blocked, skipping point")
-                    return
+                    return False
                 if heading is None:
                     yaw = bearing(pose, target)
 
         # diff drive turns on the spot first, so the following move is a straight line
         if heading is None and abs(angle_diff(yaw, pose[2])) > self.rotate_threshold:
             self.send_goal(pose[0], pose[1], yaw, stop)
-        self.send_goal(target[0], target[1], yaw, stop)
+        return self.send_goal(target[0], target[1], yaw, stop)
 
     def make_plan(self, pose, target, yaw):
         """Poses of the move_base plan, [] if unreachable, None if the service failed."""
@@ -572,8 +711,24 @@ class MapDrive(MarkerVisualization):
             rospy.loginfo("Moving to (%.2f, %.2f, %.0f deg)" % (x, y, degrees(yaw)))
             self.move_base.send_goal(goal)
 
+        anchor, anchor_time = self.robot_pose(), rospy.Time.now()
         while not self.move_base.wait_for_result(rospy.Duration(0.1)):
             self.check_stop(stop)
+            if self.stall_timeout <= 0:
+                continue
+            pose = self.robot_pose()
+            if distance(pose, anchor) > STALL_DISTANCE:
+                anchor, anchor_time = pose, rospy.Time.now()
+            elif (rospy.Time.now() - anchor_time).to_sec() > self.stall_timeout:
+                # our own cancel, so this must not end the job like a cancel by someone else
+                rospy.logwarn("No progress for %.0f s, giving up on (%.2f, %.2f)"
+                              % (self.stall_timeout, x, y))
+                with self.lock:
+                    self.check_stop(stop)
+                    self.move_base.cancel_goal()
+                self.move_base.wait_for_result(rospy.Duration(2.0))
+                self.check_stop(stop)
+                return False
         self.check_stop(stop)
 
         state = self.move_base.get_state()

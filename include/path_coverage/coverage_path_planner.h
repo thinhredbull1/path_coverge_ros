@@ -70,6 +70,8 @@ private:
   double rejoin_clearance_;
   double rejoin_radius_;
   double detour_margin_;
+  double obstacle_clearance_;
+  double blocked_tolerance_;
 
   ros::Subscriber path_sub_;
   ros::Publisher ack_pub_;

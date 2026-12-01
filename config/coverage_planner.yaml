@@ -13,6 +13,8 @@ CoveragePathPlanner:
   rejoin_clearance: 0.3         # [m] free path needed behind an obstacle before rejoining
   rejoin_radius: 0.25           # [m] detour finished when this close to the rejoin point
   detour_margin: 0.2            # [m] leave the path this far before the blocked point
+  # obstacle_clearance is set per drive type in coverage_planner_<drive_type>.yaml
+  blocked_tolerance: 0.05       # [m] the plugin calls a pose blocked below obstacle_clearance minus this
 
 # TEB settings for following the path closely (these also affect normal navigation)
 TebLocalPlannerROS:

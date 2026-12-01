@@ -9,21 +9,28 @@ if __name__ == "__main__":
 	import matplotlib.pyplot as plt
 	import matplotlib.patches
 
-def calc_path(poly, robot_width, bStartTop=False):
-	"""
-	Takes in a monotone shapely Polygon without obstacles and calculates a coverage path with given width through it
-	"""
-	ret = []
-	up = False
-	pos_next = None
-	last_x = None
+def line_parts(geom):
+	"""The LineStrings with a length inside any intersection result, points and empties are dropped"""
+	if geom.is_empty:
+		return []
+	if geom.geom_type == "LineString":
+		return [geom]
+	return [part for sub in getattr(geom, "geoms", []) for part in line_parts(sub)]
 
+
+def calc_paths(poly, robot_width, bStartTop=False):
+	"""
+	Takes in a shapely Polygon without obstacles and calculates coverage paths with given width through it.
+	A monotone polygon gives one path. Where a sweep line crosses the polygon more than once, or
+	shrinking the polygon splits it, several paths are returned. The caller has to drive between
+	them around whatever is in the way.
+	"""
 	# Decrease width to integer number of runs
 	poly_width = poly.bounds[2]-poly.bounds[0]
 	poly_height = poly.bounds[3]-poly.bounds[1]
 
 	if poly_width < robot_width and poly_height < robot_width:
-		return ret # Don't bother
+		return [] # Don't bother
 
 	# Reduce size of polygon by width
 	poly_inner = poly.buffer(-robot_width/2.0)
@@ -38,7 +45,14 @@ def calc_path(poly, robot_width, bStartTop=False):
 
 	if poly_inner.is_empty:
 		# No polygon left
-		return ret
+		return []
+
+	# a move from one lane to the next has to stay inside this
+	allowed = poly.buffer(1e-3)
+
+	chains = [] # lanes that can be driven in one go, as [index of last sweep line, [(x, y1, y2), ...]]
+	last_x = None
+	index = 0
 
 	for x in np.arange(poly_inner.bounds[0], poly_inner.bounds[2]+plow_width, plow_width):
 		# Correct rounding errors. Stay slightly inside, a line exactly on a rotated
@@ -46,42 +60,59 @@ def calc_path(poly, robot_width, bStartTop=False):
 		x = min(max(x, poly_inner.bounds[0]+1e-6), poly_inner.bounds[2]-1e-6)
 		if last_x is not None and x - last_x < 1e-4: continue
 		last_x = x
+		index += 1
 
-		# Get both intersections of current x with y
-		intersections_y = None
+		# All pieces of the sweep line which are inside the polygon
 		if poly_inner.bounds[0] == poly_inner.bounds[2]:
 			# more a line then polygon
-			intersections_y = [poly_inner.bounds[1], poly_inner.bounds[3]]
+			segments = [(poly_inner.bounds[1], poly_inner.bounds[3])]
 		else:
 			try:
 				vertline = LineString([(x, poly_inner.bounds[1]), (x, poly_inner.bounds[3])])
-				intersections = poly_inner.intersection(vertline)
-				if (type(intersections) != type(vertline)): continue
-				intersections_y = [l[1] for l in intersections.coords[:]]
+				segments = []
+				for part in line_parts(poly_inner.intersection(vertline)):
+					ys = [l[1] for l in part.coords[:]]
+					segments.append((min(ys), max(ys)))
 			except shapely.errors.TopologicalError:
 				continue
-		intersections_y.sort()
-		if bStartTop: intersections_y.reverse()
-		if len(intersections_y) < 2:
-			# Only one intersection
-			y1 = intersections_y[0]
-			ret.append([x, y1])
-		else:
-			(y1, y2) = (intersections_y[0], intersections_y[-1])
+		segments.sort()
 
-			for i in range(2): # One to follow the current plow, one to drive to the next plow
-				if i == 1:
-					up = not up
-				if up:
-					pos_next = [x, y2]
-				else:
-					pos_next = [x, y1]
+		# Continue chains of the previous sweep line, the longest shared stretch first
+		matches = []
+		for s, (y1, y2) in enumerate(segments):
+			for c, (chain_index, lanes) in enumerate(chains):
+				if chain_index != index-1: continue
+				prev_x, prev_y1, prev_y2 = lanes[-1]
+				overlap = min(y2, prev_y2) - max(y1, prev_y1)
+				if overlap < 0: continue
+				# the next lane starts on the side where this one ends
+				top = (len(lanes) % 2 == 1) != bStartTop
+				step = LineString([(prev_x, prev_y2 if top else prev_y1), (x, y2 if top else y1)])
+				if allowed.covers(step):
+					matches.append((overlap, s, c))
+		used_segments, used_chains = set(), set()
+		for overlap, s, c in sorted(matches, reverse=True):
+			if s in used_segments or c in used_chains: continue
+			used_segments.add(s)
+			used_chains.add(c)
+			chains[c][0] = index
+			chains[c][1].append((x,) + segments[s])
+		for s, segment in enumerate(segments):
+			if s not in used_segments:
+				chains.append([index, [(x,) + segment]])
 
-				pos_cur = pos_next
-				if not pos_cur in ret:
-					ret.append(pos_cur)
-
-	return ret
+	paths = []
+	for _, lanes in chains:
+		path = []
+		for i, (x, y1, y2) in enumerate(lanes):
+			ends = [y1, y2]
+			if (i % 2 == 1) != bStartTop: ends.reverse()
+			for y in ends:
+				if [x, y] not in path:
+					path.append([x, y])
+		if len(path) >= 2:
+			paths.append(path)
+	return paths
 
 
 if __name__ == "__main__":
@@ -94,13 +125,9 @@ if __name__ == "__main__":
 	def test(points, width=0.1, bStartTop=False):
 		fig, ax = plt.subplots()
 		poly = Polygon(points)
-		path = calc_path(poly, width, bStartTop)
-
-		pos_last = None
-		for pos_cur in path:
-			if pos_last is not None:
+		for path in calc_paths(poly, width, bStartTop):
+			for pos_last, pos_cur in zip(path, path[1:]):
 				paint_arrow(ax, pos_last, pos_cur, width)
-			pos_last = pos_cur
 
 		ax.axis([poly.bounds[0]-width*2, poly.bounds[2]+width*2, poly.bounds[1]-width*2, poly.bounds[3]+width*2])
 		ax.add_patch(matplotlib.patches.Polygon(points))

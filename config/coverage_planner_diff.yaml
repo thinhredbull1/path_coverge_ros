@@ -1,4 +1,9 @@
 # Load after coverage_planner.yaml for a differential drive robot
+
+# Keep obstacle_clearance >= half the TEB footprint width + min_obstacle_dist (0.2 + 0.2).
+CoveragePathPlanner:
+  obstacle_clearance: 0.40      # [m] robot centre to obstacle on coverage paths, 0 = off
+
 TebLocalPlannerROS:
   max_vel_y: 0.0
   acc_lim_y: 0.0

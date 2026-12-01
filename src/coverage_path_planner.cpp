@@ -48,6 +48,8 @@ void CoveragePathPlanner::initialize(std::string name, costmap_2d::Costmap2DROS*
   private_nh.param("rejoin_clearance", rejoin_clearance_, 0.3);
   private_nh.param("rejoin_radius", rejoin_radius_, 0.25);
   private_nh.param("detour_margin", detour_margin_, 0.2);
+  private_nh.param("obstacle_clearance", obstacle_clearance_, 0.0);
+  private_nh.param("blocked_tolerance", blocked_tolerance_, 0.05);
 
   // the fallback keeps its usual parameter namespace, e.g. ~/NavfnROS
   fallback_ = loader_.createInstance(fallback_type);
@@ -62,6 +64,8 @@ void CoveragePathPlanner::initialize(std::string name, costmap_2d::Costmap2DROS*
   initialized_ = true;
   ROS_INFO("CoveragePathPlanner ready, listening on %s, other goals use %s", path_topic.c_str(),
            fallback_type.c_str());
+  ROS_INFO("CoveragePathPlanner obstacle_clearance %.2f m (tolerance %.2f m)", obstacle_clearance_,
+           blocked_tolerance_);
 }
 
 void CoveragePathPlanner::pathReceived(const nav_msgs::Path::ConstPtr& msg)
@@ -180,7 +184,29 @@ bool CoveragePathPlanner::isBlocked(size_t index) const
   if (!costmap->worldToMap(path_[index].pose.position.x, path_[index].pose.position.y, mx, my))
     return false;  // outside of a rolling window: nothing known
   const unsigned char cost = costmap->getCost(mx, my);
-  return cost != costmap_2d::NO_INFORMATION && cost >= costmap_2d::INSCRIBED_INFLATED_OBSTACLE;
+  if (cost != costmap_2d::NO_INFORMATION && cost >= costmap_2d::INSCRIBED_INFLATED_OBSTACLE)
+    return true;
+
+  // same rule as libs/clearance.py: no obstacle cell centre closer than the clearance.
+  // The tolerance stops costmap noise from starting detours on lanes planned at the limit
+  const double radius = obstacle_clearance_ - blocked_tolerance_;
+  if (radius <= 0.0)
+    return false;
+  const int reach = static_cast<int>(std::ceil(radius / costmap->getResolution())) + 1;
+  const int size_x = static_cast<int>(costmap->getSizeInCellsX());
+  const int size_y = static_cast<int>(costmap->getSizeInCellsY());
+  const int cx = static_cast<int>(mx), cy = static_cast<int>(my);
+  for (int y = std::max(cy - reach, 0); y <= std::min(cy + reach, size_y - 1); ++y)
+    for (int x = std::max(cx - reach, 0); x <= std::min(cx + reach, size_x - 1); ++x)
+    {
+      if (costmap->getCost(x, y) != costmap_2d::LETHAL_OBSTACLE)
+        continue;
+      double wx, wy;
+      costmap->mapToWorld(x, y, wx, wy);
+      if (std::hypot(wx - path_[index].pose.position.x, wy - path_[index].pose.position.y) < radius)
+        return true;
+    }
+  return false;
 }
 
 void CoveragePathPlanner::appendPath(size_t first, size_t last,
