@@ -6,7 +6,7 @@ import subprocess
 import tempfile
 import threading
 import traceback
-from math import atan2, ceil, cos, degrees, hypot, pi, radians, sin
+from math import atan2, ceil, cos, degrees, floor, hypot, pi, radians, sin
 
 import actionlib
 import numpy as np
@@ -14,7 +14,7 @@ import rospkg
 import rospy
 import tf2_ros
 from actionlib_msgs.msg import GoalStatus
-from geometry_msgs.msg import PointStamped, PoseStamped, Quaternion
+from geometry_msgs.msg import Point as PointMsg, PointStamped, PoseStamped, Quaternion
 from move_base_msgs.msg import MoveBaseAction, MoveBaseGoal
 from nav_msgs.msg import Path
 from nav_msgs.srv import GetPlan
@@ -84,6 +84,14 @@ class MapDrive(MarkerVisualization):
         self.costmap_max_non_lethal = rospy.get_param("~costmap_max_non_lethal", 70)
         self.boustrophedon_decomposition = rospy.get_param("~boustrophedon_decomposition", True)
         self.border_drive = rospy.get_param("~border_drive", False)
+        # Direction of the coverage lanes: "short" = parallel to the shorter side of the drawn zone,
+        # "long" = parallel to the longer side, "cell" = follow the longest side of every cell
+        self.sweep_direction = str(rospy.get_param("~sweep_direction", "short")).strip().lower()
+        if self.sweep_direction not in ("short", "long", "cell"):
+            raise ValueError("~sweep_direction must be 'short', 'long' or 'cell', got '%s'"
+                             % self.sweep_direction)
+        self.sweep_bearing = None  # lane direction of the current zone, set in run_coverage
+        self.start_corner = None   # zone corner the coverage starts from, set in run_coverage
         self.base_frame = rospy.get_param("~base_frame", "base_link")
 
         self.drive_type = str(rospy.get_param("~drive_type", DRIVE_DIFF)).strip().lower()
@@ -142,6 +150,9 @@ class MapDrive(MarkerVisualization):
 
         rospy.on_shutdown(self.on_shutdown)
         rospy.Subscriber("/clicked_point", PointStamped, self.rviz_point_received)
+        # Foxglove publishes a bare Point (no header), so the frame has to be supplied here
+        self.clicked_point_frame = rospy.get_param("~clicked_point_frame", "")
+        rospy.Subscriber("/clicked_point_foxglove", PointMsg, self.foxglove_point_received)
         rospy.Subscriber("~command", Int32, self.command_received)
         rospy.loginfo("Running in %s mode. Commands on %s: %d = stop, %d = clear zone"
                       % (self.drive_type, rospy.resolve_name("~command"), CMD_STOP, CMD_CLEAR_ZONE))
@@ -215,8 +226,25 @@ class MapDrive(MarkerVisualization):
             rospy.logwarn("Unknown command %d (%d = stop, %d = clear zone)"
                           % (msg.data, CMD_STOP, CMD_CLEAR_ZONE))
 
+    def foxglove_point_received(self, msg):
+        """Same as a /clicked_point click, but the message is a Point without a header.
+        The point is taken to be in ~clicked_point_frame (default: the global costmap frame)."""
+        frame = self.clicked_point_frame
+        if not frame:
+            grid = self.global_costmap.snapshot()
+            if grid is None:
+                rospy.logerr("No global costmap, doing nothing.")
+                return
+            frame = grid.frame_id
+        stamped = PointStamped()
+        stamped.header.frame_id = frame
+        stamped.header.stamp = rospy.Time.now()
+        stamped.point = msg
+        self.rviz_point_received(stamped)
+
     def rviz_point_received(self, msg):
         with self.lock:
+            # rospy.loginfo("get msg ")
             if self.job_running():
                 rospy.logwarn("Coverage is running, point ignored. Send stop or clear zone first.")
                 return
@@ -323,9 +351,37 @@ class MapDrive(MarkerVisualization):
 
     # ---------------------------------------------------------------- planning
 
+    def zone_sweep_bearing(self, polygon):
+        """Bearing of the shorter (or longer) side of the zone's bounding rectangle, in [0, pi)."""
+        rect = polygon.minimum_rotated_rectangle
+        if not hasattr(rect, "exterior"):
+            return None
+        p = rect.exterior.coords[:]
+        side_a = (p[1][0] - p[0][0], p[1][1] - p[0][1])
+        side_b = (p[2][0] - p[1][0], p[2][1] - p[1][1])
+        short, long_ = (side_a, side_b) if hypot(*side_a) <= hypot(*side_b) else (side_b, side_a)
+        side = short if self.sweep_direction == "short" else long_
+        return atan2(side[1], side[0]) % pi
+
     def run_coverage(self, polygon, stop):
         try:
+            self.sweep_bearing = None
+            if self.sweep_direction != "cell":
+                self.sweep_bearing = self.zone_sweep_bearing(polygon)
+                if self.sweep_bearing is not None:
+                    rospy.loginfo("Coverage lanes run parallel to the %s side of the zone (%.1f deg)"
+                                  % (self.sweep_direction, degrees(self.sweep_bearing)))
             start_pose = self.robot_pose()
+            self.start_corner = None
+            if self.sweep_bearing is not None:
+                # the corner of the zone closest to the robot: coverage starts there and the lanes
+                # move away from it
+                rect = polygon.minimum_rotated_rectangle
+                if hasattr(rect, "exterior"):
+                    self.start_corner = min(rect.exterior.coords[:4],
+                                            key=lambda c: distance(start_pose[:2], c))
+                    rospy.loginfo("Starting from the zone corner nearest to the robot (%.2f, %.2f)"
+                                  % self.start_corner)
             if self.boustrophedon_decomposition:
                 cells = self.decompose(polygon)
             else:
@@ -349,26 +405,39 @@ class MapDrive(MarkerVisualization):
         """Split the zone into obstacle free cells using the global costmap."""
         grid = self.global_costmap.snapshot()
         res = grid.resolution
-        (minx, miny, maxx, maxy) = polygon.bounds
-        col0 = int(np.floor((minx - grid.origin_x) / res))
-        col1 = int(np.ceil((maxx - grid.origin_x) / res))
-        row0 = int(np.floor((miny - grid.origin_y) / res))
-        row1 = int(np.ceil((maxy - grid.origin_y) / res))
-        if col0 < 0 or row0 < 0 or col1 > grid.width or row1 > grid.height:
-            rospy.logwarn("Zone reaches outside the global costmap (%.1f x %.1f m), the outside part is skipped."
-                          % (grid.width * res, grid.height * res))
-        col0, row0 = max(col0, 0), max(row0, 0)
-        col1, row1 = min(col1, grid.width), min(row1, grid.height)
-        if col1 <= col0 or row1 <= row0:
-            rospy.logerr("Zone is completely outside the global costmap.")
+        # The costmap is sampled on a lattice that is aligned with the lane direction (zone frame:
+        # u across the lanes, v along them), so the cells are straight in that frame and the
+        # lanes end up exactly parallel to the sides of the zone. Without a sweep direction the
+        # lattice is simply the map axes.
+        theta = 0.0 if self.sweep_bearing is None else self.sweep_bearing - pi / 2
+        cos_t, sin_t = cos(theta), sin(theta)
+
+        def to_world(u, v):
+            return u * cos_t - v * sin_t, u * sin_t + v * cos_t
+
+        zone_uv = [(x * cos_t + y * sin_t, -x * sin_t + y * cos_t) for x, y in polygon.exterior.coords]
+        u_origin = floor(min(p[0] for p in zone_uv) / res) * res
+        v_origin = floor(min(p[1] for p in zone_uv) / res) * res
+        ncols = int(ceil((max(p[0] for p in zone_uv) - u_origin) / res))
+        nrows = int(ceil((max(p[1] for p in zone_uv) - v_origin) / res))
+        if ncols < 1 or nrows < 1:
+            rospy.logerr("Zone is empty.")
             return []
 
-        # Evaluate every cell at its centre
-        xs, ys = np.meshgrid(grid.origin_x + (np.arange(col0, col1) + 0.5) * res,
-                             grid.origin_y + (np.arange(row0, row1) + 0.5) * res)
-        data = grid.data[row0:row1, col0:col1]
-        # unknown (-1), obstacles and cells outside the polygon count as occupied
-        free = (data >= 0) & (data <= self.costmap_max_non_lethal) & contains_xy(polygon, xs, ys)
+        # Evaluate every lattice point at its centre
+        us, vs = np.meshgrid(u_origin + (np.arange(ncols) + 0.5) * res,
+                             v_origin + (np.arange(nrows) + 0.5) * res)
+        xs, ys = to_world(us, vs)
+        cols = np.floor((xs - grid.origin_x) / res).astype(int)
+        rows = np.floor((ys - grid.origin_y) / res).astype(int)
+        in_grid = (cols >= 0) & (cols < grid.width) & (rows >= 0) & (rows < grid.height)
+        inside = contains_xy(polygon, xs, ys)
+        if (inside & ~in_grid).any():
+            rospy.logwarn("Zone reaches outside the global costmap (%.1f x %.1f m), the outside part is skipped."
+                          % (grid.width * res, grid.height * res))
+        data = grid.data[np.clip(rows, 0, grid.height - 1), np.clip(cols, 0, grid.width - 1)]
+        # unknown (-1), obstacles and cells outside the polygon or the costmap count as occupied
+        free = in_grid & inside & (data >= 0) & (data <= self.costmap_max_non_lethal)
         if not free.any():
             rospy.logerr("No free space inside the zone.")
             return []
@@ -391,10 +460,7 @@ class MapDrive(MarkerVisualization):
                 continue
 
             cell_polygon = Polygon([
-                (
-                    grid.origin_x + (p[0] + col0 + 0.5) * res,
-                    grid.origin_y + (p[1] + row0 + 0.5) * res
-                )
+                to_world(u_origin + (p[0] + 0.5) * res, v_origin + (p[1] + 0.5) * res)
                 for p in cell
             ])
 
@@ -418,11 +484,15 @@ class MapDrive(MarkerVisualization):
         of candidates (path, sweep_yaw): the sweep can start at either side and run in either
         direction.
         """
-        angle = get_angle_of_longest_side_to_horizontal(cell)
-        if angle is None:
-            rospy.logwarn("Cell has no valid longest side")
-            return []
-        angle += pi / 2  # up/down instead of left/right
+        if self.sweep_bearing is not None:
+            # the same lane direction in every cell, so the lanes line up across the zone
+            angle = self.sweep_bearing - pi / 2
+        else:
+            angle = get_angle_of_longest_side_to_horizontal(cell)
+            if angle is None:
+                rospy.logwarn("Cell has no valid longest side")
+                return []
+            angle += pi / 2  # up/down instead of left/right
 
         rotated = rotate_polygon(cell, angle)
         sweep_start, sweep_end = rotate_points([(0.0, 0.0), (0.0, 1.0)], -angle)
@@ -454,7 +524,8 @@ class MapDrive(MarkerVisualization):
         return [region for region in regions if region]
 
     def cover_cells(self, cells, start_pose, stop):
-        """Always continue with the region and entry corner closest to the robot."""
+        """Start at the zone corner closest to the robot, then work away from it. Among the regions
+        that are due, continue with the entry closest to the robot."""
         remaining = []  # (cell number, cell, candidates)
         is_clear = self.clearance_check(self.global_costmap) if self.obstacle_clearance > 0 else None
         for i, cell in enumerate(cells):
@@ -474,14 +545,45 @@ class MapDrive(MarkerVisualization):
         if not remaining:
             rospy.logwarn("Nothing to cover, is the zone smaller than robot_width?")
 
+        # Zone frame: u across the lanes, v along them. The lanes progress away from the start
+        # corner, so a region is only entered from the side facing that corner.
+        theta = 0.0 if self.sweep_bearing is None else self.sweep_bearing - pi / 2
+        direction = 1.0
+        if self.start_corner is not None and remaining:
+            def across(p):
+                return p[0] * cos(theta) + p[1] * sin(theta)
+            centre = np.mean([across(p) for _, _, cands in remaining for p in cands[0][0]])
+            direction = 1.0 if across(self.start_corner) <= centre else -1.0
+        else:
+            across = None
+        extents = []
+        for _, _, candidates in remaining:
+            if across is None:
+                extents.append((0.0, 0.0))
+            else:
+                values = [direction * across(p) for p in candidates[0][0]]
+                extents.append((min(values), max(values)))
+
         border_done = set()
         while remaining:
             self.check_stop(stop)
             position = self.robot_pose()[:2]
-            index, (path, sweep_yaw) = min(
-                ((i, candidate) for i, (_, _, candidates) in enumerate(remaining)
-                 for candidate in candidates),
-                key=lambda item: distance(position, item[1][0][0]))
+            pool = list(range(len(remaining)))
+            if across is not None:
+                # only regions that nothing has to be covered before, i.e. those starting before
+                # the earliest ending region is finished
+                earliest_end = min(far for _, far in extents)
+                pool = [k for k in pool if extents[k][0] <= earliest_end + 1e-6]
+            options = []
+            for k in pool:
+                candidates = remaining[k][2]
+                if across is not None:
+                    middle = sum(extents[k]) / 2.0
+                    near_side = [c for c in candidates if direction * across(c[0][0]) <= middle]
+                    candidates = near_side or candidates
+                options.extend((k, c) for c in candidates)
+            index, (path, sweep_yaw) = min(options, key=lambda item: distance(position, item[1][0][0]))
+            extents.pop(index)
             number, cell = remaining.pop(index)[:2]
             rospy.loginfo("Covering cell %d, entry %.2f m away, %d parts left"
                           % (number, distance(position, path[0]), len(remaining)))
